@@ -22,10 +22,17 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
       has_dockerfile: ${{ steps.version.outputs.has_dockerfile }}
+      image_matrix: ${{ steps.version.outputs.image_matrix }}
+      arm_on_github: ${{ steps.version.outputs.arm_on_github }}
     steps:
       - uses: actions/checkout@v4
       - id: version
         shell: bash
+        env:
+          # linux/arm64 images are built on the Mac Studio (noetl/ops
+          # scripts/local-build/noetl-publish-mac.sh). Set the repo variable
+          # ARM_BUILDS_ON_GITHUB=true to build them on GitHub's arm64 runner again.
+          ARM_ON_GITHUB: ${{ vars.ARM_BUILDS_ON_GITHUB }}
         run: |
           set -euo pipefail
           # ⚠ THE TAG IS AUTHORITATIVE, NOT Cargo.toml (noetl/ai-meta#330).
@@ -67,6 +74,16 @@ jobs:
           else
             echo "has_dockerfile=false" >> "${GITHUB_OUTPUT}"
           fi
+          AMD='{"platform":"linux/amd64","runner":"ubuntu-latest","arch_tag":"amd64"}'
+          ARM='{"platform":"linux/arm64","runner":"ubuntu-24.04-arm","arch_tag":"arm64"}'
+          if [[ "${ARM_ON_GITHUB:-}" == "true" ]]; then
+            printf 'image_matrix={"include":[%s,%s]}\n' "${AMD}" "${ARM}" >> "${GITHUB_OUTPUT}"
+            echo "arm_on_github=true" >> "${GITHUB_OUTPUT}"
+          else
+            printf 'image_matrix={"include":[%s]}\n' "${AMD}" >> "${GITHUB_OUTPUT}"
+            echo "arm_on_github=false" >> "${GITHUB_OUTPUT}"
+            echo "::notice title=linux/arm64 image not built on GitHub::The arm64 image is built on the Mac Studio: run scripts/local-build/noetl-publish-mac.sh --repo worker --version ${VERSION} --push (noetl/ops). :latest is not moved until the multi-arch manifest exists."
+          fi
 
   publish-crate:
     runs-on: ubuntu-latest
@@ -100,14 +117,8 @@ jobs:
     if: ${{ needs.verify-version.outputs.has_dockerfile == 'true' }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            runner: ubuntu-latest
-            arch_tag: amd64
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
-            arch_tag: arm64
+      # amd64 always; arm64 only when ARM_BUILDS_ON_GITHUB=true (see verify-version).
+      matrix: ${{ fromJSON(needs.verify-version.outputs.image_matrix) }}
     runs-on: ${{ matrix.runner }}
     outputs:
       image_amd64: ${{ steps.export.outputs.image_amd64 }}
@@ -157,13 +168,18 @@ jobs:
       - name: Create + push multi-arch manifest list
         env:
           VERSION: ${{ needs.verify-version.outputs.version }}
+          ARM_ON_GITHUB: ${{ needs.verify-version.outputs.arm_on_github }}
         run: |
           set -euo pipefail
-          docker buildx imagetools create \
-            -t ghcr.io/noetl/worker:${VERSION} \
-            -t ghcr.io/noetl/worker:latest \
-            ghcr.io/noetl/worker:${VERSION}-amd64 \
-            ghcr.io/noetl/worker:${VERSION}-arm64
+          TAGS=(-t ghcr.io/noetl/worker:${VERSION})
+          SRC=(ghcr.io/noetl/worker:${VERSION}-amd64)
+          if [[ "${ARM_ON_GITHUB}" == "true" ]]; then
+            TAGS+=(-t ghcr.io/noetl/worker:latest)
+            SRC+=(ghcr.io/noetl/worker:${VERSION}-arm64)
+          else
+            echo "::notice::arm64 image not built on GitHub; the arm64 half comes from the Mac Studio (noetl-publish-mac.sh --push). :latest is left alone until then."
+          fi
+          docker buildx imagetools create "${TAGS[@]}" "${SRC[@]}"
           echo "=== manifest list ==="
           docker buildx imagetools inspect ghcr.io/noetl/worker:${VERSION}
 
