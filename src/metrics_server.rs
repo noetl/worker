@@ -28,6 +28,12 @@ use axum::{
     Json, Router,
 };
 use std::collections::HashMap;
+
+use axum::extract::DefaultBodyLimit;
+
+/// Request-body cap for `POST /ehdb/tiers/{tier}` — 64 MiB, the same bound the
+/// server's execution / result / object routes take (noetl/worker#408).
+pub(crate) const TIER_APPEND_BODY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 use std::net::SocketAddr;
 use tokio::task::JoinHandle;
 
@@ -71,7 +77,15 @@ pub async fn spawn_with_index(
         // the write must resolve its store exactly the way the read does.
         .route(
             "/ehdb/tiers/{tier}",
-            get(ehdb_tier_query_handler).post(ehdb_tier_append_handler),
+            get(ehdb_tier_query_handler)
+                .post(ehdb_tier_append_handler)
+                // noetl/worker#408 / noetl/ehdb#444 — axum's 2 MB default
+                // answered 413 "length limit exceeded" for executions whose
+                // events are larger (flights-details, hotel-cards). The server
+                // already accepts these bodies on its own routes; the relay
+                // must not be the narrower pipe. Oversize RECORDS are still
+                // refused per record, explicitly, by the frame cap.
+                .layer(DefaultBodyLimit::max(TIER_APPEND_BODY_LIMIT_BYTES)),
         )
         // ai-meta#265 Phase 2 — the WAL spine, served for one execution.
         //
@@ -1235,6 +1249,15 @@ fn batch_results(raw: &Result<String, String>, expected: usize) -> Vec<Result<St
     }
 }
 
+/// True when there is at least one failure and every one of them is a
+/// frame-cap refusal (noetl/ehdb#444).
+pub(crate) fn all_failures_are_oversize(failures: &[String]) -> bool {
+    !failures.is_empty()
+        && failures
+            .iter()
+            .all(|f| crate::ehdb::eventlog::is_oversize_refusal(f))
+}
+
 fn append_reply(
     source: &str,
     appended: usize,
@@ -1254,14 +1277,36 @@ fn append_reply(
             })),
         );
     }
+    // noetl/ehdb#444 — when EVERY failure is a frame-cap refusal, nothing a
+    // retry can do will change the answer: the payload size is fixed. Say so
+    // with 413 so the server's mirror treats it as terminal instead of retrying
+    // it eight times per pass (each retry used to be counted here as the store
+    // being `unavailable`). Any other failure in the set keeps the retryable
+    // 502, because a mixed batch still has records a retry can land.
+    let terminal = all_failures_are_oversize(&failures);
     tracing::warn!(
         source,
         appended,
         requested,
         serve_state,
         failures = failures.len(),
+        terminal,
         "server-authored tier append did not land in full"
     );
+    if terminal {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "action": "ehdb.tier.append",
+                "outcome": "refused_oversize",
+                "tier_query_source": source,
+                "appended": appended,
+                "requested": requested,
+                "serve_state": serve_state,
+                "errors": failures,
+            })),
+        );
+    }
     (
         StatusCode::BAD_GATEWAY,
         Json(serde_json::json!({
@@ -2216,5 +2261,72 @@ mod claim_loop_backstop_tests {
         unsafe { std::env::set_var("NOETL_CLAIM_LOOP_UNHEALTHY_SECS", "45") };
         assert_eq!(super::claim_loop_unhealthy_after(), 45);
         unsafe { std::env::remove_var("NOETL_CLAIM_LOOP_UNHEALTHY_SECS") };
+    }
+}
+
+#[cfg(test)]
+mod oversize_refusal_tests {
+    // noetl/ehdb#444 / noetl/worker#408
+    use super::*;
+    use axum::extract::DefaultBodyLimit;
+
+    #[test]
+    fn an_all_oversize_failure_set_is_terminal_413() {
+        let big = "tier-service append failed: write: refusing to write a 1259070-byte \
+                   request frame; the reader cap is 1048576 bytes"
+            .to_string();
+        assert!(all_failures_are_oversize(std::slice::from_ref(&big)));
+        let (status, Json(body)) =
+            append_reply("service", 0, 1, vec![big.clone()], "append_refused");
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(body["outcome"], "refused_oversize");
+
+        // Mixed: a retry can still land the other record, so it stays 502.
+        let mixed = vec![big, "connect: Connection refused".to_string()];
+        assert!(!all_failures_are_oversize(&mixed));
+        let (status, _) = append_reply("service", 0, 2, mixed, "no_durable_service");
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+
+        // No failures is never "terminal".
+        assert!(!all_failures_are_oversize(&[]));
+    }
+
+    #[tokio::test]
+    async fn the_tier_append_route_accepts_bodies_over_axums_2mb_default() {
+        // Same layer the real router mounts, on a handler that only reports the
+        // size it received — so this tests the LIMIT, not the tier.
+        let app = Router::new().route(
+            "/ehdb/tiers/{tier}",
+            axum::routing::post(|body: axum::body::Bytes| async move { body.len().to_string() })
+                .layer(DefaultBodyLimit::max(TIER_APPEND_BODY_LIMIT_BYTES)),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let payload = vec![b'x'; 3 * 1024 * 1024];
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/ehdb/tiers/eventlog"))
+            .body(payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200, "3 MiB must pass the relay");
+        assert_eq!(resp.text().await.unwrap(), (3 * 1024 * 1024).to_string());
+        const { assert!(TIER_APPEND_BODY_LIMIT_BYTES >= 64 * 1024 * 1024) };
+    }
+
+    #[test]
+    fn the_real_router_mounts_the_body_limit_on_the_tier_route() {
+        // Structural guard: the test above proves the layer works; this proves
+        // the production router actually carries it on the append route.
+        let src = include_str!("metrics_server.rs");
+        let route = src.find("\"/ehdb/tiers/{tier}\",").expect("route");
+        let window = &src[route..route + 900];
+        assert!(
+            window.contains("DefaultBodyLimit::max(TIER_APPEND_BODY_LIMIT_BYTES)"),
+            "the tier append route must carry the 64 MiB body limit"
+        );
     }
 }

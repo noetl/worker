@@ -27,7 +27,9 @@ use tokio::net::TcpStream;
 
 use super::store_tier::StoreTier;
 
-use super::tier_service::{read_frame, write_request_frame, MAX_REPLY_BYTES, PROTOCOL_VERSION};
+use super::tier_service::{
+    read_frame, write_request_frame, MAX_FRAME_BYTES, MAX_REPLY_BYTES, PROTOCOL_VERSION,
+};
 
 /// Env var naming the tier service to talk to. Unset ⇒ no client.
 pub const TIER_SERVICE_ADDR_ENV: &str = "NOETL_EHDB_TIER_SERVICE_ADDR";
@@ -235,6 +237,19 @@ impl TierClient {
         payload: &[u8],
         budget: Duration,
     ) -> Result<Vec<u8>, String> {
+        // noetl/ehdb#444 — refuse an over-cap request BEFORE connecting.
+        //
+        // The write side already refused it (`write_request_frame`), but only
+        // after a connect, and the refusal came back as an `Err` that
+        // `reachability::classify` cannot tell from a dead writer. One
+        // 1,259,070-byte event retried every two minutes therefore cleared the
+        // process-wide reachability belief over and over, and every append in
+        // between reported `no_durable_service` — the open DEMOTED incident of
+        // 2026-11-28. Nothing was sent, so nothing about reachability was
+        // learned; the callers below skip `reachability::record` for it.
+        if let Some(refusal) = oversize_request_refusal(payload.len()) {
+            return Err(refusal);
+        }
         let fut = async {
             // Connect by NAME: tokio resolves it per call, so a moved pod is
             // picked up on the next attempt rather than cached forever.
@@ -300,7 +315,7 @@ impl TierClient {
             .request_within(req.to_string().as_bytes(), self.cfg.append_timeout)
             .await
             .map(|b| String::from_utf8_lossy(&b).to_string());
-        super::reachability::record(super::reachability::classify(&out));
+        record_reachability(&out);
         out
     }
 
@@ -337,7 +352,7 @@ impl TierClient {
             .request_within(req.to_string().as_bytes(), self.cfg.append_timeout)
             .await
             .map(|b| String::from_utf8_lossy(&b).to_string());
-        super::reachability::record(super::reachability::classify(&out));
+        record_reachability(&out);
         out
     }
 
@@ -488,6 +503,47 @@ pub async fn probe_at_startup() {
             );
         }
     }
+}
+
+/// Marker carried by a request refused locally for exceeding the request-frame
+/// cap (noetl/ehdb#444). Kept inside the historical `write: refusing to write`
+/// wording so every existing matcher (`eventlog.rs` oversize detection, logs,
+/// runbooks) still recognises it.
+pub(crate) const OVERSIZE_REFUSAL_MARKER: &str = "refusing to write";
+
+/// `Some(error)` when a request of `len` bytes can never be accepted by the
+/// tier service's request reader, so sending it would be pointless.
+pub(crate) fn oversize_request_refusal(len: usize) -> Option<String> {
+    if len > MAX_FRAME_BYTES as usize {
+        Some(format!(
+            "write: {OVERSIZE_REFUSAL_MARKER} a {len}-byte request frame; the reader cap is \
+             {MAX_FRAME_BYTES} bytes (not sent: an over-cap request is terminal for this \
+             payload, not a reachability fault)"
+        ))
+    } else {
+        None
+    }
+}
+
+/// True for an error this process produced without a round trip because the
+/// payload is over the request cap.
+pub(crate) fn is_local_oversize_refusal(err: &str) -> bool {
+    err.contains(OVERSIZE_REFUSAL_MARKER) && err.contains("not sent")
+}
+
+/// Feed an append's result to the reachability latch — unless no request was
+/// actually sent. A local oversize refusal says nothing about whether the
+/// writer is up, and treating it as `Unreachable` demoted the whole tier for
+/// one large event (noetl/ehdb#444).
+fn record_reachability(out: &Result<String, String>) {
+    if feeds_reachability(out) {
+        super::reachability::record(super::reachability::classify(out));
+    }
+}
+
+/// Whether an operation's result is evidence about reachability at all.
+pub(crate) fn feeds_reachability(out: &Result<String, String>) -> bool {
+    !matches!(out, Err(e) if is_local_oversize_refusal(e))
 }
 
 #[cfg(test)]
@@ -1038,5 +1094,65 @@ mod tests {
             TierProbe::Unreachable(_) => {}
             other => panic!("expected Unreachable, got {other:?}"),
         }
+    }
+
+    // ---- noetl/ehdb#444: an over-cap request is a refusal, not an outage ----
+
+    #[test]
+    fn an_over_cap_request_is_refused_locally_and_named_as_such() {
+        assert!(oversize_request_refusal(MAX_FRAME_BYTES as usize).is_none());
+        let e = oversize_request_refusal(1_259_070).expect("over the cap");
+        assert!(e.contains("refusing to write"), "{e}");
+        assert!(e.contains("1259070-byte"), "{e}");
+        assert!(is_local_oversize_refusal(&e));
+        // A real transport failure is never mistaken for one.
+        assert!(!is_local_oversize_refusal("connect: Connection refused"));
+        assert!(!is_local_oversize_refusal("timed out after 2s"));
+    }
+
+    #[tokio::test]
+    async fn an_over_cap_append_never_connects() {
+        // A black hole accepts the connect and never answers, so a request that
+        // reached the socket would sit out the whole append budget. The
+        // preflight must answer at once instead.
+        let addr = black_hole().await;
+        let client = TierClient::new(TierClientConfig {
+            addr,
+            timeout: Duration::from_millis(900),
+            append_timeout: Duration::from_millis(900),
+        });
+        let huge = "x".repeat(MAX_FRAME_BYTES as usize + 10);
+        let t = std::time::Instant::now();
+        let err = client
+            .append("e-444", &huge)
+            .await
+            .expect_err("must be refused");
+        assert!(is_local_oversize_refusal(&err), "{err}");
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "an over-cap request must be refused before any I/O, took {:?}",
+            t.elapsed()
+        );
+        let batch = vec![huge.clone()];
+        let err = client
+            .append_batch("e-444", &batch)
+            .await
+            .expect_err("batch too");
+        assert!(is_local_oversize_refusal(&err), "{err}");
+    }
+
+    #[test]
+    fn a_local_refusal_is_not_reachability_evidence() {
+        // The decision `record_reachability` makes, without the process-global
+        // latch (tests are not serialised, so asserting the latch would race).
+        let local = Err(oversize_request_refusal(2_000_000).unwrap());
+        assert!(!feeds_reachability(&local));
+        assert!(feeds_reachability(&Err(
+            "connect: Connection refused".to_string()
+        )));
+        assert!(feeds_reachability(&Err("timed out after 2s".to_string())));
+        assert!(feeds_reachability(&Ok(
+            "{\"action\":\"eventlog-append\"}".to_string()
+        )));
     }
 }
