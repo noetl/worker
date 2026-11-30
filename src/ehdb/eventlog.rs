@@ -1015,10 +1015,20 @@ pub(crate) fn serve_service_append_with(
             // retrying cannot help because the payload size does not change.
             // Matched on the writer's own wording so the classification tracks
             // the message that produces it.
-            if msg.contains("refusing to write") || msg.contains("exceeds the") {
+            //
+            // noetl/ehdb#444 — and therefore it is `Rejected`, not `Unavailable`.
+            // `Unavailable` is the store being down; this is one payload the
+            // store can never take. Labelling it `unavailable` made a single
+            // 1.26 MB event, re-sent by the repair sweep every two minutes,
+            // hold the prod DEMOTED alert open for days while every other
+            // append was being served.
+            let outcome = if is_oversize_refusal(&msg) {
                 note_oversize_refusal(&msg);
-            }
-            (None, false, Some(msg), Some(EventLogOutcome::Unavailable))
+                EventLogOutcome::Rejected
+            } else {
+                EventLogOutcome::Unavailable
+            };
+            (None, false, Some(msg), Some(outcome))
         }
         Ok(body) => match ServiceAppendAck::parse(body) {
             // A reply the service produced that acknowledges no append: one of
@@ -1197,6 +1207,15 @@ fn oversize_flag() -> &'static std::sync::atomic::AtomicBool {
     {
         &OVERSIZE_REFUSAL_OUTSTANDING
     }
+}
+
+/// Whether an append error is a frame-cap refusal — terminal for that payload.
+///
+/// Matched on the writer's (and the client preflight's) own wording so the
+/// classification tracks the message that produces it (noetl/worker#326,
+/// noetl/ehdb#444).
+pub(crate) fn is_oversize_refusal(msg: &str) -> bool {
+    msg.contains("refusing to write") || msg.contains("exceeds the")
 }
 
 /// Record that an append was refused for exceeding the frame cap.
@@ -1881,6 +1900,31 @@ mod tests {
                 .is_some_and(|d| d.contains("nothing authoritative")),
             "the demote must say why"
         );
+    }
+
+    #[test]
+    fn an_over_cap_append_is_rejected_not_unavailable() {
+        // noetl/ehdb#444. The exact prod reply: one 1,259,070-byte event the
+        // writer's 1 MiB request reader can never accept. It is a terminal
+        // property of the payload, so it is `rejected` (not degraded, not an
+        // outage) — and the serve decision is still honest that this record
+        // did not land (`append_refused`), without claiming the store is down.
+        let e = worker_env("/tmp/svc-oversize.jsonl", "primary");
+        let err = "write: refusing to write a 1259070-byte request frame; the reader cap is \
+                   1048576 bytes";
+        let s = serve_service_append_with(&e, Err(err), 0, 0.001, true);
+        assert_eq!(s.outcome, EventLogOutcome::Rejected, "{s:?}");
+        assert!(
+            !s.outcome.degraded(),
+            "an over-cap payload is not a store fault"
+        );
+        assert_eq!(s.decision.outcome_label(), "append_refused");
+        assert!(!s.decision.served_by_ehdb());
+
+        // A real transport failure keeps its meaning.
+        let t = serve_service_append_with(&e, Err("connect: Connection refused"), 0, 0.001, true);
+        assert_eq!(t.outcome, EventLogOutcome::Unavailable);
+        assert!(t.outcome.degraded());
     }
 
     #[test]
