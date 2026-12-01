@@ -2626,7 +2626,7 @@ fn run_tier_concurrency(flags: &Flags) -> ExitCode {
     };
     let distinct: std::collections::BTreeSet<(u64, u64)> = rb.mine.iter().copied().collect();
     let seqs = &rb.seqs;
-    let unparseable = rb.unparseable;
+    let (unparseable, unparseable_before_run) = rb.unparseable_split();
 
     // Positive control: assert the appends ACTUALLY happened and the log is
     // non-empty, so "0 torn records" cannot be satisfied by an empty store.
@@ -2652,6 +2652,7 @@ fn run_tier_concurrency(flags: &Flags) -> ExitCode {
             "mine_distinct": distinct.len(),
             "distinct_sequences": seqs.len(),
             "unparseable_payloads": unparseable,
+            "unparseable_before_run": unparseable_before_run,
             "scan_pages": rb.pages,
             "scan_complete": rb.complete,
             "scan_incomplete_reason": rb.incomplete_reason,
@@ -2700,8 +2701,28 @@ struct ReadBack {
     mine: Vec<(u64, u64)>,
     /// `global_sequence` of every record belonging to this run.
     seqs: std::collections::BTreeSet<u64>,
-    /// Payloads that would not parse (torn records that read as data).
-    unparseable: usize,
+    /// `global_sequence` (if present) of every payload that would not parse
+    /// (torn records that read as data), across the whole paged log.
+    unparseable_seqs: Vec<Option<u64>>,
+}
+
+impl ReadBack {
+    /// `(in_span, before_run)` counts of unparseable payloads. Only those at or
+    /// after this run's first record (or with no sequence) can belong to this
+    /// run; older ones are history from other writers. With no run records at
+    /// all the check already fails, so the raw total is reported as in-span.
+    fn unparseable_split(&self) -> (usize, usize) {
+        let total = self.unparseable_seqs.len();
+        let Some(&first) = self.seqs.iter().next() else {
+            return (total, 0);
+        };
+        let in_span = self
+            .unparseable_seqs
+            .iter()
+            .filter(|s| !matches!(s, Some(v) if *v < first))
+            .count();
+        (in_span, total - in_span)
+    }
 }
 
 /// Page through the event log with the exclusive `after` cursor (ascending
@@ -2760,7 +2781,7 @@ where
                 // A payload that will not parse is a torn record that
                 // survived read-back — the worst case, because it reads as
                 // data.
-                Err(_) => rb.unparseable += 1,
+                Err(_) => rb.unparseable_seqs.push(r["global_sequence"].as_u64()),
             }
         }
         if page.len() < page_size {
@@ -3032,7 +3053,10 @@ mod tier_readback_tests {
         let t = read_back_pages(RUN, 3, 10, |_, _| Err("boom".to_string()));
         assert_eq!(t.unwrap_err(), ReadBackError::Transport("boom".into()));
         let r = read_back_pages(RUN, 3, 10, |_, _| Ok("error disk full".to_string()));
-        assert_eq!(r.unwrap_err(), ReadBackError::Refused("error disk full".into()));
+        assert_eq!(
+            r.unwrap_err(),
+            ReadBackError::Refused("error disk full".into())
+        );
         let u = read_back_pages(RUN, 3, 10, |_, _| Ok("unavailable x".to_string()));
         assert!(matches!(u.unwrap_err(), ReadBackError::Refused(_)));
         let j = read_back_pages(RUN, 3, 10, |_, _| Ok("not json".to_string()));
@@ -3046,7 +3070,55 @@ mod tier_readback_tests {
             serde_json::json!({"global_sequence": 2, "payload": "{torn"}),
         ];
         let rb = read_back_pages(RUN, 3, 10, |a, l| fake_scan(&store, a, l)).unwrap();
-        assert_eq!(rb.unparseable, 1);
+        assert_eq!(rb.unparseable_split(), (1, 0));
         assert_eq!(rb.mine.len(), 1);
+    }
+
+    #[test]
+    fn unparseable_before_the_run_is_ignored_but_reported() {
+        let store = vec![
+            serde_json::json!({"global_sequence": 1, "payload": "{old torn"}),
+            rec(2, RUN, 0, 0),
+            rec(3, RUN, 1, 0),
+        ];
+        let rb = read_back_pages(RUN, 3, 10, |a, l| fake_scan(&store, a, l)).unwrap();
+        assert_eq!(rb.unparseable_split(), (0, 1));
+    }
+
+    #[test]
+    fn unparseable_after_the_run_start_is_counted() {
+        let store = vec![
+            serde_json::json!({"global_sequence": 1, "payload": "{old torn"}),
+            rec(2, RUN, 0, 0),
+            serde_json::json!({"global_sequence": 3, "payload": "{new torn"}),
+            serde_json::json!({"payload": "{no seq"}),
+        ];
+        let rb = read_back_pages(RUN, 10, 10, |a, l| fake_scan_loose(&store, a, l)).unwrap();
+        assert_eq!(rb.unparseable_split(), (2, 1));
+    }
+
+    #[test]
+    fn unparseable_with_no_run_records_reports_raw_total() {
+        let store = vec![serde_json::json!({"global_sequence": 1, "payload": "{torn"})];
+        let rb = read_back_pages(RUN, 3, 10, |a, l| fake_scan(&store, a, l)).unwrap();
+        assert_eq!(rb.unparseable_split(), (1, 0));
+    }
+
+    /// Like `fake_scan` but tolerates records without a `global_sequence`;
+    /// those are served only on the first page (no cursor yet).
+    fn fake_scan_loose(
+        store: &[serde_json::Value],
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<String, String> {
+        let page: Vec<&serde_json::Value> = store
+            .iter()
+            .filter(|r| match r["global_sequence"].as_u64() {
+                Some(s) => s > after.unwrap_or(0),
+                None => after.is_none(),
+            })
+            .take(limit.clamp(1, 1_000))
+            .collect();
+        Ok(serde_json::json!({ "records": page }).to_string())
     }
 }
