@@ -2489,6 +2489,11 @@ fn parse_flags(args: &[String]) -> Result<Flags, String> {
 ///
 /// Exit: 0 = the log is well formed; 1 = torn / lost / duplicated.
 ///
+/// The read-back pages the whole log with the exclusive `after` cursor
+/// ([`read_back_pages`]): the store is durable, so this run's records sit after
+/// any history, past the server's 1000-record page cap. A read that stops
+/// early (page bound, stuck cursor) is `scan_complete: false` and `ok: false`.
+///
 /// Flags: `--clients N` (default 16), `--appends M` (default 12),
 ///        `--addr host:port` (default: `NOETL_EHDB_TIER_SERVICE_ADDR`).
 fn run_tier_concurrency(flags: &Flags) -> ExitCode {
@@ -2536,7 +2541,7 @@ fn run_tier_concurrency(flags: &Flags) -> ExitCode {
         }
     };
 
-    let (failures, scan_body) = rt.block_on(async move {
+    let (failures, client) = rt.block_on(async move {
         let client = TierClient::new(TierClientConfig {
             addr: addr.clone(),
             timeout: std::time::Duration::from_secs(30),
@@ -2569,14 +2574,19 @@ fn run_tier_concurrency(flags: &Flags) -> ExitCode {
                 Err(e) => failures.push(format!("task panicked: {e}")),
             }
         }
-        // A failed fetch is a FAILURE, never a zero that reads as a pass.
-        let scan_body = client.scan(None, 1_000).await;
-        (failures, scan_body)
+        (failures, client)
     });
 
-    let scan_body = match scan_body {
-        Ok(b) => b,
-        Err(e) => {
+    // Page the whole log: the store is durable, so this run's records sit
+    // AFTER however much history earlier runs left behind.
+    let rb = match read_back_pages(
+        run as u64,
+        TIER_READBACK_PAGE,
+        TIER_READBACK_MAX_PAGES,
+        |after, limit| rt.block_on(client.scan(after, limit)),
+    ) {
+        Ok(rb) => rb,
+        Err(ReadBackError::Transport(e)) => {
             println!(
                 "{}",
                 serde_json::json!({
@@ -2588,71 +2598,43 @@ fn run_tier_concurrency(flags: &Flags) -> ExitCode {
             );
             return ExitCode::FAILURE;
         }
-    };
-    if scan_body.starts_with("error") || scan_body.starts_with("unavailable") {
-        println!(
-            "{}",
-            serde_json::json!({
-                "suite": "ehdb-tier-concurrency",
-                "ok": false,
-                "reason": "the log did not read back",
-                "appends_failed": failures.len(),
-                "body": scan_body,
-            })
-        );
-        return ExitCode::FAILURE;
-    }
-
-    // Parsed with a parser, fail-loud — never substring-matched.
-    let v: serde_json::Value = match serde_json::from_str(&scan_body) {
-        Ok(v) => v,
-        Err(e) => {
+        Err(ReadBackError::Refused(body)) => {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "suite": "ehdb-tier-concurrency",
+                    "ok": false,
+                    "reason": "the log did not read back",
+                    "appends_failed": failures.len(),
+                    "body": body,
+                })
+            );
+            return ExitCode::FAILURE;
+        }
+        Err(ReadBackError::NotJson(e)) => {
             println!(
                 "{}",
                 serde_json::json!({
                     "suite": "ehdb-tier-concurrency",
                     "ok": false,
                     "reason": "scan body is not JSON",
-                    "error": e.to_string(),
+                    "error": e,
                 })
             );
             return ExitCode::FAILURE;
         }
     };
-    let records = v["records"].as_array().cloned().unwrap_or_default();
-
-    // Only THIS run's records — the store is durable and carries history.
-    let mut mine: Vec<(u64, u64)> = Vec::new();
-    let mut unparseable = 0usize;
-    let mut seqs = std::collections::BTreeSet::new();
-    for r in &records {
-        let Some(p) = r["payload"].as_str() else {
-            continue;
-        };
-        match serde_json::from_str::<serde_json::Value>(p) {
-            Ok(parsed) => {
-                if parsed["run"].as_u64() == Some(run as u64) {
-                    mine.push((
-                        parsed["client"].as_u64().unwrap_or(u64::MAX),
-                        parsed["n"].as_u64().unwrap_or(u64::MAX),
-                    ));
-                    if let Some(s) = r["global_sequence"].as_u64() {
-                        seqs.insert(s);
-                    }
-                }
-            }
-            // A payload that will not parse is a torn record that survived
-            // read-back — the worst case, because it reads as data.
-            Err(_) => unparseable += 1,
-        }
-    }
-    let distinct: std::collections::BTreeSet<(u64, u64)> = mine.iter().copied().collect();
+    let distinct: std::collections::BTreeSet<(u64, u64)> = rb.mine.iter().copied().collect();
+    let seqs = &rb.seqs;
+    let unparseable = rb.unparseable;
 
     // Positive control: assert the appends ACTUALLY happened and the log is
     // non-empty, so "0 torn records" cannot be satisfied by an empty store.
+    // An incomplete read-back is a failure, never a pass on a truncated log.
     let ok = failures.is_empty()
+        && rb.complete
         && unparseable == 0
-        && !records.is_empty()
+        && rb.records_read > 0
         && distinct.len() == total
         && seqs.len() == total;
 
@@ -2666,10 +2648,13 @@ fn run_tier_concurrency(flags: &Flags) -> ExitCode {
             "appends_per_client": appends,
             "expected": total,
             "appends_failed": failures.len(),
-            "records_in_store": records.len(),
+            "records_in_store": rb.records_read,
             "mine_distinct": distinct.len(),
             "distinct_sequences": seqs.len(),
             "unparseable_payloads": unparseable,
+            "scan_pages": rb.pages,
+            "scan_complete": rb.complete,
+            "scan_incomplete_reason": rb.incomplete_reason,
             "first_failures": failures.iter().take(3).collect::<Vec<_>>(),
         })
     );
@@ -2677,6 +2662,125 @@ fn run_tier_concurrency(flags: &Flags) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// Records requested per read-back page. The server clamps `limit` to
+/// `MAX_SCAN_LIMIT` (1000), so this is the largest page it will serve.
+const TIER_READBACK_PAGE: usize = 1_000;
+
+/// Safety bound on read-back pages (500 pages = 500k records). Hitting it is a
+/// reported failure (`scan_complete: false`), never a silently truncated read.
+const TIER_READBACK_MAX_PAGES: usize = 500;
+
+/// Why a read-back could not even start counting.
+#[derive(Debug, PartialEq)]
+enum ReadBackError {
+    /// The scan request itself failed.
+    Transport(String),
+    /// The service answered `error…` / `unavailable…` instead of a page.
+    Refused(String),
+    /// A page body was not JSON.
+    NotJson(String),
+}
+
+/// What the paged read-back saw of the log.
+#[derive(Debug, Default)]
+struct ReadBack {
+    /// Pages fetched (including a final empty one).
+    pages: usize,
+    /// True only if the end of the log was reached; false if a bound or a
+    /// stuck cursor stopped the read early.
+    complete: bool,
+    /// Why the read stopped short, when `complete` is false.
+    incomplete_reason: Option<String>,
+    /// Records read back across all pages (history included).
+    records_read: usize,
+    /// `(client, n)` of every record belonging to this run.
+    mine: Vec<(u64, u64)>,
+    /// `global_sequence` of every record belonging to this run.
+    seqs: std::collections::BTreeSet<u64>,
+    /// Payloads that would not parse (torn records that read as data).
+    unparseable: usize,
+}
+
+/// Page through the event log with the exclusive `after` cursor (ascending
+/// `global_sequence`), accounting only this run's records.
+///
+/// `fetch(after, limit)` returns one scan body. Stops at an empty or short page
+/// (end of log). If the cursor fails to advance, or `max_pages` is exhausted,
+/// the result is `complete: false` with a reason.
+fn read_back_pages<F>(
+    run: u64,
+    page_size: usize,
+    max_pages: usize,
+    mut fetch: F,
+) -> Result<ReadBack, ReadBackError>
+where
+    F: FnMut(Option<u64>, usize) -> Result<String, String>,
+{
+    let mut rb = ReadBack::default();
+    let mut after: Option<u64> = None;
+    loop {
+        if rb.pages >= max_pages {
+            let reason = format!("page bound {max_pages} reached before the end of the log");
+            rb.incomplete_reason = Some(reason);
+            return Ok(rb);
+        }
+        let body = fetch(after, page_size).map_err(ReadBackError::Transport)?;
+        rb.pages += 1;
+        if body.starts_with("error") || body.starts_with("unavailable") {
+            return Err(ReadBackError::Refused(body));
+        }
+        // Parsed with a parser, fail-loud — never substring-matched.
+        let v: serde_json::Value =
+            serde_json::from_str(&body).map_err(|e| ReadBackError::NotJson(e.to_string()))?;
+        let page = v["records"].as_array().cloned().unwrap_or_default();
+        if page.is_empty() {
+            rb.complete = true;
+            return Ok(rb);
+        }
+        rb.records_read += page.len();
+        for r in &page {
+            let Some(p) = r["payload"].as_str() else {
+                continue;
+            };
+            match serde_json::from_str::<serde_json::Value>(p) {
+                Ok(parsed) => {
+                    if parsed["run"].as_u64() == Some(run) {
+                        rb.mine.push((
+                            parsed["client"].as_u64().unwrap_or(u64::MAX),
+                            parsed["n"].as_u64().unwrap_or(u64::MAX),
+                        ));
+                        if let Some(s) = r["global_sequence"].as_u64() {
+                            rb.seqs.insert(s);
+                        }
+                    }
+                }
+                // A payload that will not parse is a torn record that
+                // survived read-back — the worst case, because it reads as
+                // data.
+                Err(_) => rb.unparseable += 1,
+            }
+        }
+        if page.len() < page_size {
+            rb.complete = true;
+            return Ok(rb);
+        }
+        let last = page
+            .iter()
+            .filter_map(|r| r["global_sequence"].as_u64())
+            .max();
+        let floor = after.unwrap_or(0);
+        match last {
+            Some(l) if l > floor => after = Some(l),
+            _ => {
+                let pages = rb.pages;
+                let reason = format!("scan cursor did not advance past {floor} on page {pages}");
+                rb.incomplete_reason = Some(reason);
+                return Ok(rb);
+            }
+        }
     }
 }
 
@@ -2840,5 +2944,109 @@ mod tier_load_tests {
             served(Err("timed out after 2s".into())),
             Err("timed out after 2s".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod tier_readback_tests {
+    use super::*;
+
+    const RUN: u64 = 777;
+
+    /// A record as the scan returns it: `global_sequence` plus a JSON-string payload.
+    fn rec(seq: u64, run: u64, client: u64, n: u64) -> serde_json::Value {
+        serde_json::json!({
+            "global_sequence": seq,
+            "payload": format!(r#"{{"run":{run},"client":{client},"n":{n}}}"#),
+        })
+    }
+
+    /// A fake store honouring the real scan semantics: ascending, `after`
+    /// exclusive, `limit` clamped to 1000.
+    fn fake_scan(
+        store: &[serde_json::Value],
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<String, String> {
+        let page: Vec<&serde_json::Value> = store
+            .iter()
+            .filter(|r| r["global_sequence"].as_u64().unwrap() > after.unwrap_or(0))
+            .take(limit.clamp(1, 1_000))
+            .collect();
+        Ok(serde_json::json!({ "records": page }).to_string())
+    }
+
+    #[test]
+    fn empty_store_reads_complete_with_nothing() {
+        let rb = read_back_pages(RUN, 3, 10, |a, l| fake_scan(&[], a, l)).unwrap();
+        assert!(rb.complete);
+        assert_eq!(rb.records_read, 0);
+        assert!(rb.mine.is_empty() && rb.seqs.is_empty());
+    }
+
+    #[test]
+    fn multi_page_read_accounts_every_record() {
+        let store: Vec<_> = (1..=8).map(|s| rec(s, RUN, s, 0)).collect();
+        let rb = read_back_pages(RUN, 3, 10, |a, l| fake_scan(&store, a, l)).unwrap();
+        assert!(rb.complete, "{:?}", rb.incomplete_reason);
+        assert_eq!(rb.records_read, 8);
+        assert_eq!(rb.mine.len(), 8);
+        assert_eq!(rb.seqs.len(), 8);
+        // 3 + 3 + 2 (the short page ends the read).
+        assert_eq!(rb.pages, 3);
+    }
+
+    #[test]
+    fn run_records_only_in_a_later_page_are_found() {
+        // The bug: old history fills the first pages; this run's sit after it.
+        let mut store: Vec<_> = (1..=6).map(|s| rec(s, 1, 0, s)).collect();
+        store.extend((7..=10).map(|s| rec(s, RUN, s, 0)));
+        let rb = read_back_pages(RUN, 3, 10, |a, l| fake_scan(&store, a, l)).unwrap();
+        assert!(rb.complete);
+        assert_eq!(rb.records_read, 10);
+        assert_eq!(rb.mine.len(), 4);
+        assert_eq!(rb.seqs.len(), 4);
+    }
+
+    #[test]
+    fn exhausted_page_bound_is_incomplete_not_a_pass() {
+        let store: Vec<_> = (1..=20).map(|s| rec(s, RUN, s, 0)).collect();
+        let rb = read_back_pages(RUN, 3, 2, |a, l| fake_scan(&store, a, l)).unwrap();
+        assert!(!rb.complete);
+        assert_eq!(rb.pages, 2);
+        assert_eq!(rb.records_read, 6);
+        assert!(rb.incomplete_reason.unwrap().contains("page bound"));
+    }
+
+    #[test]
+    fn a_stuck_cursor_is_incomplete() {
+        let store: Vec<_> = (1..=3).map(|s| rec(s, RUN, s, 0)).collect();
+        // Ignores `after`: always the same full page.
+        let rb = read_back_pages(RUN, 3, 10, |_, l| fake_scan(&store, None, l)).unwrap();
+        assert!(!rb.complete);
+        assert!(rb.incomplete_reason.unwrap().contains("did not advance"));
+    }
+
+    #[test]
+    fn failures_are_loud() {
+        let t = read_back_pages(RUN, 3, 10, |_, _| Err("boom".to_string()));
+        assert_eq!(t.unwrap_err(), ReadBackError::Transport("boom".into()));
+        let r = read_back_pages(RUN, 3, 10, |_, _| Ok("error disk full".to_string()));
+        assert_eq!(r.unwrap_err(), ReadBackError::Refused("error disk full".into()));
+        let u = read_back_pages(RUN, 3, 10, |_, _| Ok("unavailable x".to_string()));
+        assert!(matches!(u.unwrap_err(), ReadBackError::Refused(_)));
+        let j = read_back_pages(RUN, 3, 10, |_, _| Ok("not json".to_string()));
+        assert!(matches!(j.unwrap_err(), ReadBackError::NotJson(_)));
+    }
+
+    #[test]
+    fn unparseable_payloads_are_counted() {
+        let store = vec![
+            rec(1, RUN, 0, 0),
+            serde_json::json!({"global_sequence": 2, "payload": "{torn"}),
+        ];
+        let rb = read_back_pages(RUN, 3, 10, |a, l| fake_scan(&store, a, l)).unwrap();
+        assert_eq!(rb.unparseable, 1);
+        assert_eq!(rb.mine.len(), 1);
     }
 }
