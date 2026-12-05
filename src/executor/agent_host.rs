@@ -488,12 +488,17 @@ mod tests {
         };
         check(AgentBudget::default(), DEFAULT_TOOL_TIMEOUT_SECS);
 
-        // Only this test touches TOOL_TIMEOUT_ENV.
+        // Only this test touches TOOL_TIMEOUT_ENV; the caller's value is
+        // restored afterwards.
+        let saved = std::env::var_os(TOOL_TIMEOUT_ENV);
         std::env::set_var(TOOL_TIMEOUT_ENV, "600");
         let from_env = AgentBudget::from_env();
         std::env::set_var(TOOL_TIMEOUT_ENV, "not-a-number");
         let bad = AgentBudget::from_env();
-        std::env::remove_var(TOOL_TIMEOUT_ENV);
+        match saved {
+            Some(v) => std::env::set_var(TOOL_TIMEOUT_ENV, v),
+            None => std::env::remove_var(TOOL_TIMEOUT_ENV),
+        }
         assert_eq!(from_env.tool_timeout_secs, 600);
         check(from_env, 600);
         assert_eq!(bad.tool_timeout_secs, DEFAULT_TOOL_TIMEOUT_SECS);
