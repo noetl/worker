@@ -648,12 +648,15 @@ impl CommandExecutor {
         // the noetl-tools `AuthConfig` shape or the tool's flat
         // connection fields BEFORE serde deserialization.  See
         // `auth_alias` module + noetl/ai-meta#48 for the regression
-        // brief.  Idempotent: if `auth` is already a struct (or
-        // absent), this is a no-op + no HTTP call.
+        // brief.  An auth block that names `credential:` is fetched
+        // too, unless that name is already in `ctx.secrets`
+        // (noetl/worker#415).  A block with no credential alias is a
+        // no-op + no HTTP call.
         let alias_secrets = match resolve_auth_alias_through_outage(
             &mut tool_config_value,
             &dispatch_client,
             command.execution_id,
+            &ctx.secrets,
         )
         .await
         {
@@ -1974,6 +1977,7 @@ async fn resolve_auth_alias_through_outage(
     tool_config_value: &mut serde_json::Value,
     client: &ControlPlaneClient,
     execution_id: i64,
+    context_secrets: &std::collections::HashMap<String, String>,
 ) -> std::result::Result<
     std::collections::HashMap<String, String>,
     super::auth_alias::CredentialResolutionError,
@@ -1983,7 +1987,14 @@ async fn resolve_auth_alias_through_outage(
     let mut delay = std::time::Duration::from_millis(500);
     loop {
         let mut attempt = tool_config_value.clone();
-        match super::auth_alias::resolve_auth_alias(&mut attempt, client, execution_id).await {
+        match super::auth_alias::resolve_auth_alias(
+            &mut attempt,
+            client,
+            execution_id,
+            context_secrets,
+        )
+        .await
+        {
             Ok(secrets) => {
                 *tool_config_value = attempt;
                 return Ok(secrets);
@@ -7307,9 +7318,14 @@ mod tests_auth_alias_outage {
         });
 
         let mut config = serde_json::json!({"kind": "http", "auth": "absent_alias"});
-        let err = resolve_auth_alias_through_outage(&mut config, &client, 1)
-            .await
-            .expect_err("the alias does not exist");
+        let err = resolve_auth_alias_through_outage(
+            &mut config,
+            &client,
+            1,
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .expect_err("the alias does not exist");
         assert!(err.is_terminal(), "gave up during the outage: {err}");
     }
 }
