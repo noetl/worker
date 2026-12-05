@@ -121,20 +121,26 @@ fn preview(v: &Value) -> Value {
     json!({ "preview": &s[..end], "truncated_bytes": s.len() - end })
 }
 
-/// Run one tool call bound to a playbook as a child execution, through the
-/// registry's `kind: playbook` (start + await + extract result).
-async fn run_playbook_call(
-    registry: &ToolRegistry,
-    ctx: &ExecutionContext,
-    call: &AgentToolCall,
+/// The `kind: playbook` call that starts one child for a tool call.
+///
+/// The child budget (`budget.tool_timeout_secs`) goes only in the playbook
+/// config's `timeout`, and the outer `ToolConfig.timeout` stays `None`. The
+/// playbook tool reads the outer value as the HTTP client timeout for the
+/// start/status requests (`None` keeps its 30 s default, same as the old
+/// explicit `Some(30)`). Newer tools releases also read it first for the
+/// blocking wait, ahead of the playbook config's value. With the outer value
+/// unset, the budget decides the wait under both behaviours, and a stuck
+/// start request still gives up after 30 s instead of after the whole budget.
+fn child_tool_config(
+    input: &Value,
     path: &str,
     result_step: Option<&str>,
     budget: &AgentBudget,
-) -> (AgentToolOutput, Option<String>) {
+) -> ToolConfig {
     // The tool input becomes the child's workload, with JSON types kept (the
     // CLI flattens values to strings; the cluster passes them through).
-    let payload = match &call.input {
-        Value::Object(_) => call.input.clone(),
+    let payload = match input {
+        Value::Object(_) => input.clone(),
         Value::Null => json!({}),
         other => json!({ "input": other }),
     };
@@ -149,13 +155,26 @@ async fn run_playbook_call(
     if let Some(step) = result_step {
         config["result_step"] = json!(step);
     }
-    let cfg = ToolConfig {
+    ToolConfig {
         kind: "playbook".into(),
         config,
-        timeout: Some(30),
+        timeout: None,
         retry: None,
         auth: None,
-    };
+    }
+}
+
+/// Run one tool call bound to a playbook as a child execution, through the
+/// registry's `kind: playbook` (start + await + extract result).
+async fn run_playbook_call(
+    registry: &ToolRegistry,
+    ctx: &ExecutionContext,
+    call: &AgentToolCall,
+    path: &str,
+    result_step: Option<&str>,
+    budget: &AgentBudget,
+) -> (AgentToolOutput, Option<String>) {
+    let cfg = child_tool_config(&call.input, path, result_step, budget);
     match registry.execute_from_config(&cfg, ctx).await {
         Ok(r) => {
             let child = r.child_execution_id.clone();
@@ -449,6 +468,41 @@ mod tests {
             Some("123")
         );
         assert_eq!(child_id_from_error("http 500"), None);
+    }
+
+    /// The child budget has to decide the child's wait whichever timeout the
+    /// playbook tool reads first: the playbook config's `timeout` (older
+    /// tools) or the outer `ToolConfig.timeout` (newer tools). So the budget
+    /// goes in the config, and the outer value stays unset rather than a
+    /// shorter number that would cut the child off.
+    #[test]
+    fn child_config_carries_the_budget_including_the_env_override() {
+        let check = |budget: AgentBudget, want: u64| {
+            let cfg = child_tool_config(&json!({"who": "x"}), "tests/ok", None, &budget);
+            assert_eq!(cfg.kind, "playbook");
+            assert_eq!(cfg.config["timeout"], json!(want));
+            assert_eq!(
+                cfg.timeout, None,
+                "an outer timeout would win over the child budget on newer tools"
+            );
+        };
+        check(AgentBudget::default(), DEFAULT_TOOL_TIMEOUT_SECS);
+
+        // Only this test touches TOOL_TIMEOUT_ENV; the caller's value is
+        // restored afterwards.
+        let saved = std::env::var_os(TOOL_TIMEOUT_ENV);
+        std::env::set_var(TOOL_TIMEOUT_ENV, "600");
+        let from_env = AgentBudget::from_env();
+        std::env::set_var(TOOL_TIMEOUT_ENV, "not-a-number");
+        let bad = AgentBudget::from_env();
+        match saved {
+            Some(v) => std::env::set_var(TOOL_TIMEOUT_ENV, v),
+            None => std::env::remove_var(TOOL_TIMEOUT_ENV),
+        }
+        assert_eq!(from_env.tool_timeout_secs, 600);
+        check(from_env, 600);
+        assert_eq!(bad.tool_timeout_secs, DEFAULT_TOOL_TIMEOUT_SECS);
+        check(bad, DEFAULT_TOOL_TIMEOUT_SECS);
     }
 
     #[tokio::test]
