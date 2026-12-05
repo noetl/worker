@@ -35,8 +35,20 @@
 //!    error rather than the cryptic serde mismatch the worker used
 //!    to surface.
 //!
-//! The helper is idempotent: if `auth` is already a struct (or
-//! absent), it's a no-op and the helper returns immediately.
+//! An `auth` **block** (`{type: bearer, credential: <alias>}`) is
+//! already the shape noetl-tools' `AuthResolver` deserializes. The
+//! resolver does not call the keychain; it reads
+//! `ExecutionContext.secrets[credential]`. When that alias is not
+//! already in `context_secrets`, this helper fetches it and returns
+//! the secret under the alias, leaving the block as written
+//! (noetl/worker#415). A block with no `credential` (an inline token,
+//! `gcp_adc`, ...) is left alone. A block whose `credential` is
+//! already a key of `context_secrets` is also left alone, so an
+//! env-mounted secret keeps satisfying the step without a keychain
+//! round-trip and without being overwritten.
+//!
+//! The helper is idempotent when `auth` is absent, is a block with no
+//! credential alias, or names a secret the context already holds.
 
 use std::collections::HashMap;
 
@@ -203,12 +215,21 @@ const SOURCE_FIELD_MAP: &[(&str, &str)] = &[
 /// can lift them at request time.  Returns an empty map when no
 /// secret seeding is required (postgres path mutates fields directly).
 ///
-/// No-op if `tool_config_value` is not an object or its `auth` field
-/// is missing / already a struct.
+/// No-op if `tool_config_value` is not an object, its `auth` field is
+/// missing, or `auth` is a block that does not name a new keychain
+/// alias (no `credential`, or that alias is already in
+/// `context_secrets`). A block that names an alias not yet in the
+/// context is fetched and the secret is returned under the alias; the
+/// block is not rewritten.
+///
+/// `context_secrets` is the execution context's secret map as it
+/// stands before this call (env-mounted keychain entries). Names
+/// already present are not fetched and not replaced.
 pub async fn resolve_auth_alias(
     tool_config_value: &mut Value,
     client: &ControlPlaneClient,
     execution_id: i64,
+    context_secrets: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>, CredentialResolutionError> {
     // task_sequence pipelines carry the keychain alias on each
     // SUB-TASK (`credential:` / `auth:` inside a pipeline entry), not
@@ -239,7 +260,9 @@ pub async fn resolve_auth_alias(
             for task in tasks.iter_mut() {
                 if let Some(task_obj) = task.as_object_mut() {
                     for (_label, spec) in task_obj.iter_mut() {
-                        let secrets = resolve_single_tool_alias(spec, client, execution_id).await?;
+                        let secrets =
+                            resolve_single_tool_alias(spec, client, execution_id, context_secrets)
+                                .await?;
                         all_secrets.extend(secrets);
                     }
                 }
@@ -266,7 +289,9 @@ pub async fn resolve_auth_alias(
         if let Some(obj) = tool_config_value.as_object_mut() {
             for endpoint in ["source", "target"] {
                 if let Some(sub) = obj.get_mut(endpoint) {
-                    let secrets = resolve_single_tool_alias(sub, client, execution_id).await?;
+                    let secrets =
+                        resolve_single_tool_alias(sub, client, execution_id, context_secrets)
+                            .await?;
                     all_secrets.extend(secrets);
                 }
             }
@@ -302,7 +327,7 @@ pub async fn resolve_auth_alias(
         return Ok(all_secrets);
     }
 
-    resolve_single_tool_alias(tool_config_value, client, execution_id).await
+    resolve_single_tool_alias(tool_config_value, client, execution_id, context_secrets).await
 }
 
 /// The keychain alias an `auth:` slot names: a bare alias string, or the
@@ -354,6 +379,48 @@ async fn resolve_auth_slot(
     Ok(secrets)
 }
 
+/// Fetch the credential an auth block's `credential` names and return
+/// its secret under that alias. The block is not modified.
+///
+/// The secret value is returned to the caller and is never logged.
+/// Copies that `apply_credential` writes into a scratch config (postgres
+/// passwords, and similar) are zeroized with the fetched payload; they
+/// are not part of the tool config.
+async fn seed_auth_block_credential(
+    alias: &str,
+    client: &ControlPlaneClient,
+    execution_id: i64,
+    context_secrets: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, CredentialResolutionError> {
+    // Already in the execution context: AuthResolver will find it.
+    // Skipping the fetch keeps that value (including during a keychain
+    // blip) and does not overwrite it with a keychain copy.
+    if context_secrets.contains_key(alias) {
+        return Ok(HashMap::new());
+    }
+
+    let mut credential = fetch_credential_maybe_sealed(client, alias, execution_id)
+        .await
+        .map_err(|source| classify_fetch_error(alias, source))?
+        .ok_or_else(|| CredentialResolutionError::AliasNotFound {
+            alias: alias.to_string(),
+        })?;
+    let mut scratch = serde_json::Map::new();
+    let secrets = apply_credential(&mut scratch, alias, &credential)?;
+    use zeroize::Zeroize;
+    for v in scratch.values_mut() {
+        if let Value::String(s) = v {
+            s.zeroize();
+        }
+    }
+    for v in credential.data.values_mut() {
+        if let Value::String(s) = v {
+            s.zeroize();
+        }
+    }
+    Ok(secrets)
+}
+
 /// Resolve a keychain alias on a single (non-pipeline) tool config.
 ///
 /// Looks for the alias under `auth` or `credential`, fetches the
@@ -361,11 +428,29 @@ async fn resolve_auth_slot(
 /// applies it (injecting flat connection fields for postgres, an
 /// `AuthConfig` struct for bearer/api_key/basic).  Returns the
 /// secrets to seed into the execution context (empty for postgres).
+///
+/// An `auth` object is not rewritten. When it carries `credential:`,
+/// the named secret is seeded (see [`seed_auth_block_credential`]).
 async fn resolve_single_tool_alias(
     tool_config_value: &mut Value,
     client: &ControlPlaneClient,
     execution_id: i64,
+    context_secrets: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>, CredentialResolutionError> {
+    // `auth: {type, credential}` is already the AuthConfig block
+    // noetl-tools deserializes. Seed the secret and leave the block
+    // as written (noetl/worker#415). A block with no credential alias
+    // (inline token, gcp_adc, ...) stays a no-op.
+    if tool_config_value.get("auth").is_some_and(Value::is_object) {
+        let alias = auth_slot_alias(tool_config_value).map(|(alias, _)| alias);
+        return match alias {
+            Some(alias) => {
+                seed_auth_block_credential(&alias, client, execution_id, context_secrets).await
+            }
+            None => Ok(HashMap::new()),
+        };
+    }
+
     let map = match tool_config_value.as_object_mut() {
         Some(m) => m,
         None => return Ok(HashMap::new()),
@@ -1098,19 +1183,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_op_when_auth_field_is_already_a_struct() {
-        // No HTTP call should be made when auth is already a struct.
-        // We pass a non-functional client and rely on the early return.
+    async fn no_op_when_auth_block_has_no_credential_alias() {
+        // An inline token (or gcp_adc, or any block without `credential`)
+        // is not a keychain alias. No HTTP call. A dead client proves it.
+        let client = ControlPlaneClient::new("http://0.0.0.0:0");
+        let mut cfg = serde_json::json!({
+            "kind": "http",
+            "auth": {"type": "bearer", "token": "already-in-the-block"},
+        });
+
+        let secrets = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
+            .await
+            .unwrap();
+        assert!(secrets.is_empty());
+        assert_eq!(cfg["auth"]["type"], "bearer");
+        assert_eq!(cfg["auth"]["token"], "already-in-the-block");
+    }
+
+    #[tokio::test]
+    async fn auth_block_whose_credential_is_already_in_context_is_not_fetched() {
+        // The name already satisfies AuthResolver via the execution
+        // context (env-mounted keychain, or anything seeded earlier).
+        // Do not call the keychain and do not replace that secret.
+        // A dead client proves no fetch. noetl/worker#415.
         let client = ControlPlaneClient::new("http://0.0.0.0:0");
         let mut cfg = serde_json::json!({
             "kind": "http",
             "auth": {"type": "bearer", "credential": "explicit"},
         });
+        let mut context_secrets = HashMap::new();
+        context_secrets.insert("explicit".to_string(), "from-context".to_string());
 
-        let secrets = resolve_auth_alias(&mut cfg, &client, 1).await.unwrap();
-        assert!(secrets.is_empty());
+        let secrets = resolve_auth_alias(&mut cfg, &client, 1, &context_secrets)
+            .await
+            .unwrap();
+        assert!(
+            secrets.is_empty(),
+            "an existing context secret must not be overwritten"
+        );
         assert_eq!(cfg["auth"]["type"], "bearer");
         assert_eq!(cfg["auth"]["credential"], "explicit");
+        assert!(
+            !cfg.to_string().contains("from-context"),
+            "the context secret must not be copied into the tool config"
+        );
     }
 
     #[tokio::test]
@@ -1121,7 +1237,9 @@ mod tests {
             "code": "result = {'status': 'ok'}",
         });
 
-        let secrets = resolve_auth_alias(&mut cfg, &client, 1).await.unwrap();
+        let secrets = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
+            .await
+            .unwrap();
         assert!(secrets.is_empty());
         assert!(cfg.get("auth").is_none());
     }
@@ -1131,7 +1249,9 @@ mod tests {
         let client = ControlPlaneClient::new("http://0.0.0.0:0");
         let mut cfg = serde_json::json!("not an object");
 
-        let secrets = resolve_auth_alias(&mut cfg, &client, 1).await.unwrap();
+        let secrets = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
+            .await
+            .unwrap();
         assert!(secrets.is_empty());
     }
 
@@ -1176,6 +1296,42 @@ mod tests {
         (base, handle)
     }
 
+    fn bearer_credential(name: &str, token: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": "1",
+            "name": name,
+            "type": "bearer",
+            "data": {"token": token},
+            "tags": [],
+            "description": null,
+        })
+    }
+
+    /// Like [`spawn_keychain`], but the body depends on the alias.
+    async fn spawn_keychain_by_alias(
+        creds: HashMap<String, serde_json::Value>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/api/credentials/{alias}",
+            get(move |Path(alias): Path<String>| {
+                let creds = creds.clone();
+                async move {
+                    match creds.get(&alias).cloned() {
+                        Some(body) => Ok(Json(body)),
+                        None => Err(StatusCode::NOT_FOUND),
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let base = format!("http://{}", addr);
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("axum serve");
+        });
+        (base, handle)
+    }
+
     /// A clean 404 from the keychain (the alias isn't bound) is the
     /// live-repro fixture from noetl/ai-meta#78 (`pg_noetl_k8s`).  It
     /// must classify as terminal `AliasNotFound` so the executor emits
@@ -1190,7 +1346,7 @@ mod tests {
             "command": "SELECT 1",
         });
 
-        let err = resolve_auth_alias(&mut cfg, &client, 1)
+        let err = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
             .await
             .expect_err("missing alias must error");
 
@@ -1217,7 +1373,7 @@ mod tests {
             "command": "SELECT 1",
         });
 
-        let err = resolve_auth_alias(&mut cfg, &client, 1)
+        let err = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
             .await
             .expect_err("transport failure must error");
 
@@ -1264,7 +1420,7 @@ mod tests {
             "auth": "pg_noetl_k8s",
         });
 
-        let err = resolve_auth_alias(&mut cfg, &client, 1)
+        let err = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
             .await
             .expect_err("500 must error");
         assert!(
@@ -1301,7 +1457,7 @@ mod tests {
             "auth": "pg_noetl_k8s",
         });
 
-        let err = resolve_auth_alias(&mut cfg, &client, 1)
+        let err = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
             .await
             .expect_err("5xx must error");
         assert!(
@@ -1331,7 +1487,7 @@ mod tests {
             "auth": "weird",
         });
 
-        let err = resolve_auth_alias(&mut cfg, &client, 1)
+        let err = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
             .await
             .expect_err("unsupported type must error");
         assert!(
@@ -1360,8 +1516,161 @@ mod tests {
             auth_slot_alias(&json!({"auth": {"type": "bearer", "credential": "ehg"}})),
             Some(("ehg".to_string(), false))
         );
-        assert_eq!(auth_slot_alias(&json!({"auth": {"type": "bearer", "token": "x"}})), None);
+        assert_eq!(
+            auth_slot_alias(&json!({"auth": {"type": "bearer", "token": "x"}})),
+            None
+        );
         assert_eq!(auth_slot_alias(&json!({"endpoint": "http://x"})), None);
         assert_eq!(auth_slot_alias(&json!({"auth": "  "})), None);
+    }
+
+    /// noetl/worker#415: `auth: {type: bearer, credential: <alias>}` on an
+    /// http or mcp step must fetch the keychain credential and seed it
+    /// under the alias, leaving the block as written. The string form
+    /// still rewrites `auth` into that same block and seeds the same secret.
+    ///
+    /// A `credential` value that started as `{{ workload.admin_credential }}`
+    /// reaches this helper already rendered (the same upstream render the
+    /// string form `auth: '{{ workload.admin_credential }}'` gets). The
+    /// alias below is that rendered value.
+    #[tokio::test]
+    async fn http_and_mcp_auth_block_seeds_keychain_secret_like_the_string_form() {
+        let token = "sekret-token-value";
+        let alias = "from_workload";
+        let (base, handle) = spawn_keychain(Some(bearer_credential(alias, token))).await;
+        let client = ControlPlaneClient::new(&base);
+
+        for kind in ["http", "mcp"] {
+            let mut block = serde_json::json!({
+                "kind": kind,
+                "url": "http://ehgraph.example/v1/admin/backup",
+                "auth": {"type": "bearer", "credential": alias},
+            });
+            let before = block["auth"].clone();
+            let secrets = resolve_auth_alias(&mut block, &client, 7, &HashMap::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                secrets.get(alias).map(String::as_str),
+                Some(token),
+                "{kind} block form must seed the keychain token"
+            );
+            assert_eq!(
+                block["auth"], before,
+                "{kind} block must be left as written"
+            );
+            assert!(
+                !block.to_string().contains(token),
+                "{kind} tool config must not contain the credential value"
+            );
+
+            let mut string_form = serde_json::json!({
+                "kind": kind,
+                "url": "http://ehgraph.example/v1/admin/backup",
+                "auth": alias,
+            });
+            let secrets = resolve_auth_alias(&mut string_form, &client, 7, &HashMap::new())
+                .await
+                .unwrap();
+            assert_eq!(secrets.get(alias).map(String::as_str), Some(token));
+            assert_eq!(string_form["auth"]["type"], "bearer");
+            assert_eq!(string_form["auth"]["credential"], alias);
+            assert!(
+                !string_form.to_string().contains(token),
+                "{kind} string form must not copy the token into the config"
+            );
+        }
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn auth_block_missing_from_keychain_is_terminal_when_not_in_context() {
+        let (base, handle) = spawn_keychain(None).await;
+        let client = ControlPlaneClient::new(&base);
+        let mut cfg = serde_json::json!({
+            "kind": "mcp",
+            "auth": {"type": "bearer", "credential": "ehgraph_admin"},
+        });
+        let err = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
+            .await
+            .expect_err("missing alias must error");
+        assert!(
+            matches!(err, CredentialResolutionError::AliasNotFound { ref alias } if alias == "ehgraph_admin"),
+            "block form 404 must classify as AliasNotFound, got: {err:?}"
+        );
+        assert!(err.is_terminal());
+        assert_eq!(cfg["auth"]["credential"], "ehgraph_admin");
+        handle.abort();
+    }
+
+    /// `kind: agent` already resolved both shapes. A string alias is
+    /// rewritten; a nested auth block is left as written; both secrets
+    /// are seeded. Neither value is written into the tool config.
+    #[tokio::test]
+    async fn agent_string_and_block_seed_secrets_and_leave_the_block() {
+        let mut creds = HashMap::new();
+        creds.insert(
+            "anthropic".to_string(),
+            bearer_credential("anthropic", "model-key"),
+        );
+        creds.insert(
+            "ehgraph_admin".to_string(),
+            bearer_credential("ehgraph_admin", "admin-token"),
+        );
+        let (base, handle) = spawn_keychain_by_alias(creds).await;
+        let client = ControlPlaneClient::new(&base);
+        let mut cfg = serde_json::json!({
+            "kind": "agent",
+            "auth": "anthropic",
+            "mcp_servers": [{
+                "endpoint": "http://mcp.example/mcp",
+                "auth": {
+                    "type": "bearer",
+                    "credential": "ehgraph_admin",
+                    "header": "keep-me"
+                }
+            }]
+        });
+        let secrets = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            secrets.get("anthropic").map(String::as_str),
+            Some("model-key")
+        );
+        assert_eq!(
+            secrets.get("ehgraph_admin").map(String::as_str),
+            Some("admin-token")
+        );
+        assert_eq!(cfg["auth"]["type"], "bearer");
+        assert_eq!(cfg["auth"]["credential"], "anthropic");
+        assert_eq!(cfg["mcp_servers"][0]["auth"]["credential"], "ehgraph_admin");
+        assert_eq!(cfg["mcp_servers"][0]["auth"]["header"], "keep-me");
+        let dumped = cfg.to_string();
+        assert!(!dumped.contains("model-key"));
+        assert!(!dumped.contains("admin-token"));
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn agent_auth_block_seeds_secret_and_leaves_the_block() {
+        let (base, handle) =
+            spawn_keychain(Some(bearer_credential("anthropic", "model-key"))).await;
+        let client = ControlPlaneClient::new(&base);
+        let mut cfg = serde_json::json!({
+            "kind": "agent",
+            "auth": {"type": "bearer", "credential": "anthropic"},
+        });
+        let before = cfg["auth"].clone();
+        let secrets = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            secrets.get("anthropic").map(String::as_str),
+            Some("model-key")
+        );
+        assert_eq!(cfg["auth"], before);
+        assert!(!cfg.to_string().contains("model-key"));
+        handle.abort();
     }
 }
