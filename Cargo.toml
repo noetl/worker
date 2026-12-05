@@ -264,7 +264,14 @@ wasmtime = { version = "27", optional = true }
 # 4.7.1 (noetl/travel#185, noetl/tools#121): a `kind: playbook` inside a tool list
 # (task_sequence) awaits inline and never parks — it used to park and leave the step
 # with a `parked` placeholder instead of the child's result. Top-level unchanged.
-noetl-tools = "=4.7.1"
+# 6.0.0 (product-fix plan #8): tool-level `retry:` actually retries (one engine,
+# legacy shapes normalised, typos rejected; tools v5.0.0) and `transfer` does a
+# real upsert with explicit key_columns, a documented `%s` target.query and an
+# atomic replace (tools v6.0.0); 6.0.1/6.0.2 are fixes on top. noetl-executor
+# re-exports noetl-tools types (ExecutionContext), so it moves with this pin:
+# noetl-executor 0.17 is the first executor built on noetl-tools 6 (noetl/cli#128);
+# 0.14 still linked 4.x and failed to compile against a tools-6 ExecutionContext.
+noetl-tools = "=6.0.2"
 
 # Shared execution core -- types and utilities shared with the noetl
 # CLI's local-mode runner.  Adoptions:
@@ -279,7 +286,7 @@ noetl-tools = "=4.7.1"
 # See Appendix H of the global hybrid cloud blueprint at
 # https://noetl.dev/docs/architecture/noetl_global_hybrid_cloud_grid_distributed_architecture_blueprint
 # and especially § H.10 (the tree-walker vs pull-model finding).
-noetl-executor = "0.14"
+noetl-executor = "0.17"
 
 # Same-node zero-copy IPC cache for over-budget tool results
 # (R-2.1 / noetl/cli#39).  When `call.done`'s serialised

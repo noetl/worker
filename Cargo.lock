@@ -3214,9 +3214,9 @@ dependencies = [
 
 [[package]]
 name = "noetl-executor"
-version = "0.14.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2adc771f02e9b5c117cc749626a72c2c359b499f2d809ac3dae375fa328a2234"
+checksum = "02d3f83bb48662b3a958d150a8cbfe415503aa9782b6084b3f5bda92aa5d6220"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3244,9 +3244,9 @@ checksum = "fcdc9657471e917de19608a327a65eafb0d4bef5df5271c991c85982a5ccdf07"
 
 [[package]]
 name = "noetl-tools"
-version = "4.7.1"
+version = "6.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1891c538df793fe9dfd9dd1f873d5473ad5d8b0bbc91fc634c7f95ba17bc699"
+checksum = "fe0b6945a8c469a09c58ae6482f21b30de5b9f173fde7d48c026379b3d3758de"
 dependencies = [
  "anyhow",
  "arrow 53.4.1",
