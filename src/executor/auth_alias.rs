@@ -42,10 +42,12 @@
 //! already in `context_secrets`, this helper fetches it and returns
 //! the secret under the alias, leaving the block as written
 //! (noetl/worker#415). A block with no `credential` (an inline token,
-//! `gcp_adc`, ...) is left alone. A block whose `credential` is
-//! already a key of `context_secrets` is also left alone, so an
-//! env-mounted secret keeps satisfying the step without a keychain
-//! round-trip and without being overwritten.
+//! `gcp_adc`, ...) is left alone, as is one whose effective auth is
+//! inline (a bearer `token` next to `credential`, which `AuthResolver`
+//! prefers). A block whose `credential` is already a key of
+//! `context_secrets` is also left alone, for every tool kind including
+//! `agent`, so an env-mounted secret keeps satisfying the step without
+//! a keychain round-trip and without being overwritten.
 //!
 //! The helper is idempotent when `auth` is absent, is a block with no
 //! credential alias, or names a secret the context already holds.
@@ -311,17 +313,23 @@ pub async fn resolve_auth_alias(
         == Some("agent");
     if is_agent {
         let mut all_secrets = HashMap::new();
-        all_secrets.extend(resolve_auth_slot(tool_config_value, client, execution_id).await?);
+        all_secrets.extend(
+            resolve_auth_slot(tool_config_value, client, execution_id, context_secrets).await?,
+        );
         if let Some(obj) = tool_config_value.as_object_mut() {
             for key in ["mcp_servers", "agents"] {
                 if let Some(Value::Array(items)) = obj.get_mut(key) {
                     for item in items.iter_mut() {
-                        all_secrets.extend(resolve_auth_slot(item, client, execution_id).await?);
+                        all_secrets.extend(
+                            resolve_auth_slot(item, client, execution_id, context_secrets).await?,
+                        );
                     }
                 }
             }
             if let Some(remote) = obj.get_mut("remote") {
-                all_secrets.extend(resolve_auth_slot(remote, client, execution_id).await?);
+                all_secrets.extend(
+                    resolve_auth_slot(remote, client, execution_id, context_secrets).await?,
+                );
             }
         }
         return Ok(all_secrets);
@@ -332,31 +340,61 @@ pub async fn resolve_auth_alias(
 
 /// The keychain alias an `auth:` slot names: a bare alias string, or the
 /// `credential:` of an auth block. `(alias, was_string)`.
+///
+/// A bare string is trimmed, and the block it is rewritten into carries
+/// that trimmed alias. A block's `credential` is returned exactly as
+/// written, because `AuthResolver` looks the secret up under that exact
+/// key; the keychain fetch trims it (see [`seed_auth_block_credential`]).
 pub(crate) fn auth_slot_alias(slot: &Value) -> Option<(String, bool)> {
     match slot.get("auth")? {
         Value::String(s) if !s.trim().is_empty() => Some((s.trim().to_string(), true)),
         Value::Object(m) => m
             .get("credential")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
+            .filter(|a| !a.trim().is_empty())
             .map(|a| (a.to_string(), false)),
         _ => None,
+    }
+}
+
+/// True when noetl-tools' `AuthResolver` would read `credential` from the
+/// execution context for this auth block, given its precedence rules:
+///
+/// - `bearer`: an inline `token` wins; `credential` is only read without one.
+/// - `basic` / `api_key`: `credential` wins over inline values.
+/// - `gcp_adc` / `none`: `credential` is never read.
+///
+/// A missing or unrecognized `type` counts as using the credential, which
+/// keeps the seeding behavior for blocks this helper does not understand.
+fn auth_block_reads_credential(block: &serde_json::Map<String, Value>) -> bool {
+    let auth_type = block
+        .get("type")
+        .and_then(Value::as_str)
+        .map(|t| t.trim().to_ascii_lowercase());
+    match auth_type.as_deref() {
+        Some("bearer") => !block.get("token").is_some_and(|t| !t.is_null()),
+        Some("gcp_adc") | Some("none") => false,
+        _ => true,
     }
 }
 
 /// Fetch the alias one `auth:` slot names and return its secret under the
 /// alias. A bare alias string is rewritten into the auth block the credential's
 /// type implies (bearer / api_key / basic), as for any other tool; an auth
-/// block is left as written.
+/// block is left as written and, like any other tool's block, is not fetched
+/// when `context_secrets` already holds its alias.
 async fn resolve_auth_slot(
     slot: &mut Value,
     client: &ControlPlaneClient,
     execution_id: i64,
+    context_secrets: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>, CredentialResolutionError> {
     let Some((alias, was_string)) = auth_slot_alias(slot) else {
         return Ok(HashMap::new());
     };
+    if !was_string {
+        return seed_auth_block_credential(&alias, client, execution_id, context_secrets).await;
+    }
     let mut credential = fetch_credential_maybe_sealed(client, &alias, execution_id)
         .await
         .map_err(|source| classify_fetch_error(&alias, source))?
@@ -365,10 +403,8 @@ async fn resolve_auth_slot(
         })?;
     let mut scratch = serde_json::Map::new();
     let secrets = apply_credential(&mut scratch, &alias, &credential)?;
-    if was_string {
-        if let (Some(map), Some(block)) = (slot.as_object_mut(), scratch.remove("auth")) {
-            map.insert("auth".to_string(), block);
-        }
+    if let (Some(map), Some(block)) = (slot.as_object_mut(), scratch.remove("auth")) {
+        map.insert("auth".to_string(), block);
     }
     use zeroize::Zeroize;
     for v in credential.data.values_mut() {
@@ -386,6 +422,10 @@ async fn resolve_auth_slot(
 /// Copies that `apply_credential` writes into a scratch config (postgres
 /// passwords, and similar) are zeroized with the fetched payload; they
 /// are not part of the tool config.
+///
+/// `alias` is the block's `credential` exactly as written. The secret is
+/// checked and returned under that exact key, which is the key
+/// `AuthResolver` reads. The keychain is queried with the trimmed form.
 async fn seed_auth_block_credential(
     alias: &str,
     client: &ControlPlaneClient,
@@ -399,11 +439,12 @@ async fn seed_auth_block_credential(
         return Ok(HashMap::new());
     }
 
-    let mut credential = fetch_credential_maybe_sealed(client, alias, execution_id)
+    let lookup = alias.trim();
+    let mut credential = fetch_credential_maybe_sealed(client, lookup, execution_id)
         .await
-        .map_err(|source| classify_fetch_error(alias, source))?
+        .map_err(|source| classify_fetch_error(lookup, source))?
         .ok_or_else(|| CredentialResolutionError::AliasNotFound {
-            alias: alias.to_string(),
+            alias: lookup.to_string(),
         })?;
     let mut scratch = serde_json::Map::new();
     let secrets = apply_credential(&mut scratch, alias, &credential)?;
@@ -440,8 +481,14 @@ async fn resolve_single_tool_alias(
     // `auth: {type, credential}` is already the AuthConfig block
     // noetl-tools deserializes. Seed the secret and leave the block
     // as written (noetl/worker#415). A block with no credential alias
-    // (inline token, gcp_adc, ...) stays a no-op.
-    if tool_config_value.get("auth").is_some_and(Value::is_object) {
+    // (inline token, gcp_adc, ...) stays a no-op, and so does a block
+    // whose effective auth is inline (a bearer `token` beside
+    // `credential`): AuthResolver never reads that credential, so a
+    // keychain lookup would only add a way to fail.
+    if let Some(Value::Object(block)) = tool_config_value.get("auth") {
+        if !auth_block_reads_credential(block) {
+            return Ok(HashMap::new());
+        }
         let alias = auth_slot_alias(tool_config_value).map(|(alias, _)| alias);
         return match alias {
             Some(alias) => {
@@ -1522,6 +1569,18 @@ mod tests {
         );
         assert_eq!(auth_slot_alias(&json!({"endpoint": "http://x"})), None);
         assert_eq!(auth_slot_alias(&json!({"auth": "  "})), None);
+        assert_eq!(
+            auth_slot_alias(&json!({"auth": " anthropic "})),
+            Some(("anthropic".to_string(), true))
+        );
+        assert_eq!(
+            auth_slot_alias(&json!({"auth": {"type": "bearer", "credential": " ehg "}})),
+            Some((" ehg ".to_string(), false))
+        );
+        assert_eq!(
+            auth_slot_alias(&json!({"auth": {"type": "bearer", "credential": "  "}})),
+            None
+        );
     }
 
     /// noetl/worker#415: `auth: {type: bearer, credential: <alias>}` on an
@@ -1671,6 +1730,109 @@ mod tests {
         );
         assert_eq!(cfg["auth"], before);
         assert!(!cfg.to_string().contains("model-key"));
+        handle.abort();
+    }
+
+    /// `kind: agent` follows the same context rule as other tools: a block
+    /// (top-level or nested under `mcp_servers` / `agents` / `remote`) whose
+    /// alias the context already holds is neither fetched nor replaced.
+    /// A dead client proves no fetch.
+    #[tokio::test]
+    async fn agent_auth_blocks_already_in_context_are_not_fetched() {
+        let client = ControlPlaneClient::new("http://0.0.0.0:0");
+        let mut context_secrets = HashMap::new();
+        for name in ["anthropic", "mcp_admin", "sub_agent", "remote_key"] {
+            context_secrets.insert(name.to_string(), "from-context".to_string());
+        }
+        let mut cfg = serde_json::json!({
+            "kind": "agent",
+            "auth": {"type": "bearer", "credential": "anthropic"},
+            "mcp_servers": [{
+                "endpoint": "http://mcp.example/mcp",
+                "auth": {"type": "bearer", "credential": "mcp_admin"}
+            }],
+            "agents": [{
+                "endpoint": "http://agent.example",
+                "auth": {"type": "api_key", "credential": "sub_agent"}
+            }],
+            "remote": {
+                "endpoint": "http://remote.example",
+                "auth": {"type": "bearer", "credential": "remote_key"}
+            }
+        });
+        let before = cfg.clone();
+        let secrets = resolve_auth_alias(&mut cfg, &client, 1, &context_secrets)
+            .await
+            .unwrap();
+        assert!(
+            secrets.is_empty(),
+            "context secrets must not be re-fetched or overwritten"
+        );
+        assert_eq!(cfg, before, "agent auth blocks must be left as written");
+        assert!(!cfg.to_string().contains("from-context"));
+    }
+
+    /// `{type: bearer, token: ..., credential: ...}`: AuthResolver uses the
+    /// inline token and never reads the credential, so no keychain lookup
+    /// may happen (a missing alias or an outage must not break the step).
+    /// A dead client proves no fetch.
+    #[tokio::test]
+    async fn bearer_block_with_inline_token_skips_credential_lookup() {
+        let client = ControlPlaneClient::new("http://0.0.0.0:0");
+        for kind in ["http", "mcp"] {
+            let mut cfg = serde_json::json!({
+                "kind": kind,
+                "auth": {
+                    "type": "bearer",
+                    "token": "inline-token",
+                    "credential": "not_in_keychain"
+                },
+            });
+            let before = cfg.clone();
+            let secrets = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
+                .await
+                .unwrap();
+            assert!(secrets.is_empty(), "{kind}: inline token needs no seeding");
+            assert_eq!(cfg, before, "{kind}: block must be left as written");
+        }
+    }
+
+    #[test]
+    fn auth_block_reads_credential_matches_resolver_precedence() {
+        use serde_json::json;
+        let reads = |v: serde_json::Value| auth_block_reads_credential(v.as_object().unwrap());
+        assert!(reads(json!({"type": "bearer", "credential": "a"})));
+        let null_token = json!({"type": "bearer", "token": null, "credential": "a"});
+        assert!(reads(null_token));
+        let inline_token = json!({"type": "bearer", "token": "t", "credential": "a"});
+        assert!(!reads(inline_token));
+        let api_key = json!({"type": "api_key", "token": "t", "credential": "a"});
+        assert!(reads(api_key));
+        let basic = json!({"type": "basic", "password": "p", "credential": "a"});
+        assert!(reads(basic));
+        assert!(!reads(json!({"type": "gcp_adc", "credential": "a"})));
+        assert!(!reads(json!({"type": "none", "credential": "a"})));
+    }
+
+    /// A block whose `credential` carries stray whitespace is fetched by
+    /// the trimmed name but seeded under the exact string the block holds,
+    /// since that is the key AuthResolver looks up.
+    #[tokio::test]
+    async fn auth_block_secret_is_seeded_under_the_alias_as_written() {
+        let mut creds = HashMap::new();
+        creds.insert("padded".to_string(), bearer_credential("padded", "tok"));
+        let (base, handle) = spawn_keychain_by_alias(creds).await;
+        let client = ControlPlaneClient::new(&base);
+        let mut cfg = serde_json::json!({
+            "kind": "http",
+            "auth": {"type": "bearer", "credential": " padded "},
+        });
+        let secrets = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
+            .await
+            .unwrap();
+        assert_eq!(secrets.get(" padded ").map(String::as_str), Some("tok"));
+        assert!(!secrets.contains_key("padded"));
+        assert_eq!(cfg["auth"]["credential"], " padded ");
         handle.abort();
     }
 }
