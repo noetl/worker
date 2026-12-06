@@ -393,6 +393,16 @@ async fn resolve_auth_slot(
         return Ok(HashMap::new());
     };
     if !was_string {
+        // Same precedence guard as other tools: a block whose credential
+        // AuthResolver never reads (e.g. bearer with an inline token) is
+        // not fetched.
+        let reads = slot
+            .get("auth")
+            .and_then(Value::as_object)
+            .is_some_and(auth_block_reads_credential);
+        if !reads {
+            return Ok(HashMap::new());
+        }
         return seed_auth_block_credential(&alias, client, execution_id, context_secrets).await;
     }
     let mut credential = fetch_credential_maybe_sealed(client, &alias, execution_id)
@@ -1794,6 +1804,53 @@ mod tests {
                 .unwrap();
             assert!(secrets.is_empty(), "{kind}: inline token needs no seeding");
             assert_eq!(cfg, before, "{kind}: block must be left as written");
+        }
+    }
+
+    /// `kind: agent` applies the same inline-token precedence, both to the
+    /// top-level block and to blocks nested under `mcp_servers` / `agents`
+    /// / `remote`. A dead client proves no fetch.
+    #[tokio::test]
+    async fn agent_bearer_blocks_with_inline_token_skip_credential_lookup() {
+        let client = ControlPlaneClient::new("http://0.0.0.0:0");
+        let inline = serde_json::json!({
+            "type": "bearer",
+            "token": "inline-token",
+            "credential": "not_in_keychain"
+        });
+        let top_level = serde_json::json!({"kind": "agent", "auth": inline.clone()});
+        let nested = serde_json::json!({
+            "kind": "agent",
+            "mcp_servers": [{"endpoint": "http://mcp.example/mcp", "auth": inline.clone()}],
+            "agents": [{"endpoint": "http://agent.example", "auth": inline.clone()}],
+            "remote": {"endpoint": "http://remote.example", "auth": inline.clone()}
+        });
+        for (label, mut cfg) in [("top-level", top_level), ("nested", nested)] {
+            let before = cfg.clone();
+            let secrets = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
+                .await
+                .unwrap();
+            assert!(secrets.is_empty(), "{label}: inline token needs no seeding");
+            assert_eq!(cfg, before, "{label}: block must be left as written");
+        }
+    }
+
+    /// AuthResolver's `resolve_bearer` takes `config.token` whenever it is
+    /// `Some`, including `Some("")`, so an empty-string token is inline and
+    /// the credential is never read. A dead client proves no fetch.
+    #[tokio::test]
+    async fn bearer_block_with_empty_token_counts_as_inline() {
+        let block = serde_json::json!({"type": "bearer", "token": "", "credential": "a"});
+        assert!(!auth_block_reads_credential(block.as_object().unwrap()));
+        let client = ControlPlaneClient::new("http://0.0.0.0:0");
+        for kind in ["http", "agent"] {
+            let mut cfg = serde_json::json!({"kind": kind, "auth": block.clone()});
+            let before = cfg.clone();
+            let secrets = resolve_auth_alias(&mut cfg, &client, 1, &HashMap::new())
+                .await
+                .unwrap();
+            assert!(secrets.is_empty(), "{kind}: empty token is still inline");
+            assert_eq!(cfg, before);
         }
     }
 
