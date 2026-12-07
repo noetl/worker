@@ -817,10 +817,24 @@ impl S3Creds {
     }
 }
 
+/// Address handed to async-nats. Userinfo is removed first.
+///
+/// async-nats 0.47 (same as 0.38) authenticates only from `ConnectOptions`:
+/// the connector copies `options.auth` and does not read the URL. `ServerAddr`'s
+/// `Debug` includes the URL, and a connect failure used to interpolate
+/// `nats_url` verbatim, so `nats://user:pass@host` put the password in the
+/// error chain. Stripping does not change which credentials are sent. Those
+/// still come from `NATS_USER` / `NATS_PASSWORD`, or from `NATS_TOKEN` when
+/// that pair is unset. Inline URL userinfo is not a spool credential source.
+fn spool_dial_url(nats_url: &str) -> String {
+    crate::materializer::strip_userinfo(nats_url)
+}
+
 /// Connect a JetStream context to the platform NATS (a runtime credential,
 /// allowed direct per `execution-model.md`). Reuses the `NATS_USER` /
 /// `NATS_PASSWORD` env convention the worker's command consumer uses.
 async fn connect_jetstream(nats_url: &str) -> Result<async_nats::jetstream::Context> {
+    let dial = spool_dial_url(nats_url);
     let mut opts = async_nats::ConnectOptions::new();
     if let (Ok(user), Ok(pass)) = (std::env::var("NATS_USER"), std::env::var("NATS_PASSWORD")) {
         if !user.is_empty() {
@@ -832,9 +846,9 @@ async fn connect_jetstream(nats_url: &str) -> Result<async_nats::jetstream::Cont
         }
     }
     let client = opts
-        .connect(nats_url)
+        .connect(dial.clone())
         .await
-        .with_context(|| format!("spool NATS connect to '{nats_url}'"))?;
+        .with_context(|| format!("spool NATS connect to '{dial}'"))?;
     Ok(async_nats::jetstream::new(client))
 }
 
@@ -861,5 +875,26 @@ async fn open_circuit_kv(
                 tracing::warn!(subscription_id, error = %e, "circuit KV open/create failed; in-memory only");
             })
             .ok(),
+    }
+}
+
+#[cfg(test)]
+mod spool_dial_tests {
+    use super::spool_dial_url;
+
+    #[test]
+    fn dial_url_drops_userinfo_and_leaves_a_plain_url_alone() {
+        assert_eq!(
+            spool_dial_url("nats://noetl:noetl@nats.nats.svc:4222"),
+            "nats://nats.nats.svc:4222"
+        );
+        assert_eq!(
+            spool_dial_url("nats://127.0.0.1:4222"),
+            "nats://127.0.0.1:4222"
+        );
+        assert!(
+            !spool_dial_url("nats://user:s3cret@host:4222").contains("s3cret"),
+            "the dial address must not carry the password"
+        );
     }
 }
