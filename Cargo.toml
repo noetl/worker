@@ -406,11 +406,13 @@ futures = "0.3"
 # lock file transitively; named here so `crate::sharding` can hash directly.
 twox-hash = "1.6"
 
-# Build-fix pin (NOT used directly).  time 0.3.48 (2026-06-12) collides with
-# async-nats 0.38.0's blanket `From<Kind> for Error<Kind>` under rustc 1.92
-# (E0119, HourBase).  Pin the transitive dep to the last good release so a
-# fresh CI / image build stays off 0.3.48.  Mirrors the same pin in
-# noetl-tools 3.7.1.  Revisit when async-nats ships a fix.
+# Build-fix pin (NOT used directly).  Kept exact so a resolver cannot float
+# `time`.  The original collision was async-nats 0.38.0's blanket
+# `From<Kind> for Error<Kind>` against an impl `time` added in 0.3.48
+# (E0119, HourBase, rustc 1.92).  async-nats 0.47 dropped that impl —
+# noetl-tools builds with `time` unpinned — but this crate does not call
+# `time` itself, so the pin stays and a later resolver cannot pick a
+# different 0.3.x than the lock CI tested.
 time = "=0.3.47"
 
 # HTTP client
@@ -462,9 +464,12 @@ hostname = "0.4"
 
 # URL parsing for NATS_URL credential extraction.  Honors
 # `nats://user:pass@host` inline auth (the convention the Python
-# worker + most NATS clients use); async-nats 0.38's `connect(url)`
-# only consumes the addr portion, so we extract creds ourselves
-# and feed `ConnectOptions::with_user_and_password`.
+# worker + most NATS clients use).  async-nats 0.47 still sends only
+# `ConnectOptions` auth on CONNECT — the connector does not read URL
+# userinfo, same as 0.38 — so the state-builder and materializer extract
+# creds and feed `ConnectOptions::with_user_and_password`, and every
+# dial address is stripped before `connect` (a `ServerAddr` debug print
+# includes the URL).
 url = "2"
 urlencoding = "2"
 
