@@ -3354,8 +3354,10 @@ fn plugin_outcome_to_tool_result(
 /// command's own kind is almost always `task_sequence` — classifying *that*
 /// would treat every step the same. Instead this looks **through** the wrapper:
 /// a `task_sequence` is side-effecting iff **any** of its sub-tasks is (so a
-/// step running only `noop` / `rhai` is correctly exempt), and a non-wrapped
-/// command is classified by its own kind. Sub-tasks whose kind can't be read
+/// step running only `noop` is exempt). `rhai` is side-effecting since
+/// noetl-tools 6.1.3 (tools#116): the worker engine registers `http_*` and
+/// `sleep`, and only `noop` stays exempt. A non-wrapped command is classified
+/// by its own kind. Sub-tasks whose kind can't be read
 /// fall back to side-effecting (conservative — over-classification is safe for
 /// the adopt-only barrier).
 fn command_is_side_effecting(tool_config: &ToolConfig) -> bool {
@@ -5171,7 +5173,8 @@ mod tests {
             true,
             &tc("postgres", serde_json::json!({}))
         ));
-        assert!(!side_effect_barrier_should_check(
+        // noetl-tools 6.1.3 (tools#116): rhai is side-effecting. Only noop is exempt.
+        assert!(side_effect_barrier_should_check(
             true,
             &tc("rhai", serde_json::json!({}))
         ));
@@ -5185,10 +5188,11 @@ mod tests {
     fn command_is_side_effecting_looks_through_task_sequence() {
         // The orchestrator wraps every step's tool(s) in a task_sequence, so the
         // gate must classify by the INNER tool kind, not the wrapper.
-        // A task_sequence whose only sub-task is pure → NOT side-effecting.
+        // Only noop is exempt (noetl-tools 6.1.3 / tools#116). A rhai-only
+        // task_sequence is side-effecting, and so is rhai mixed with noop.
         assert!(!command_is_side_effecting(&task_seq(&["noop"])));
-        assert!(!command_is_side_effecting(&task_seq(&["rhai"])));
-        assert!(!command_is_side_effecting(&task_seq(&["rhai", "noop"])));
+        assert!(command_is_side_effecting(&task_seq(&["rhai"])));
+        assert!(command_is_side_effecting(&task_seq(&["rhai", "noop"])));
         // Any side-effecting sub-task makes the whole side-effecting.
         assert!(command_is_side_effecting(&task_seq(&["python"])));
         assert!(command_is_side_effecting(&task_seq(&["rhai", "http"])));
