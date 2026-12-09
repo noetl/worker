@@ -407,22 +407,31 @@ pub fn reqwest_without_url(err: reqwest::Error) -> reqwest::Error {
 /// Spans are found by each `:` followed by `//`, then a backward walk over
 /// `[A-Za-z0-9+.-]`.  That is linear: a scheme-character run is walked at
 /// most once per colon.  It matches `scheme://` after a comma or a
-/// non-scheme prefix (`-http://`, `1http://`).  Each span runs to Unicode
-/// whitespace, the end of the text, or a later `scheme://` that begins after
-/// this URL's authority has ended.  Authority ends at the first `/`, `?`,
-/// `#`, or whitespace after `://`.  A `scheme://` inside the authority, as in
-/// `postgres://admin:abc://d@h`, stays in the span.  When `@` or `%40` appears
-/// before the authority ends, [`redact_url_for_log`] returns `scheme://***`
-/// and the userinfo is not echoed.  A trailing `)"'>]}` is peeled off and put
-/// back only when its opener is the character immediately before the scheme.
+/// non-scheme prefix (`-http://`, `1http://`, `+http://`, `.http://`).
+///
+/// After `scheme://`, an `@` or `%40` anywhere before the next Unicode
+/// whitespace extends the span to that whitespace.  `/`, `?`, `#`, and a
+/// later `scheme://` do not end it, so [`redact_url_for_log`] returns
+/// `scheme://***` and the userinfo is not echoed.  That includes
+/// `postgres://admin:12/pw://y@h` and `https://host/pkg@1.2`.  A second URL
+/// after whitespace, as in `http://a/x http://u:p@b`, is its own span.
+///
+/// With no `@` or `%40` before whitespace, the span runs to that whitespace,
+/// the end of the text, or a later `scheme://` that begins after the
+/// authority has ended (the first `/`, `?`, `#`, or whitespace).  A trailing
+/// `)"'>]}` is peeled off and put back only when its opener is the character
+/// immediately before the scheme.
 ///
 /// A credential is detected only when a `scheme://` form is present.  These
 /// are left unchanged:
 ///
 /// - scheme-less `user:pass@host`
-/// - single-slash and backslash forms (`http:/...`, `http:\\...`, `C:\\Users`)
+/// - single-slash and backslash forms (`http:/...`, `http:\...`, `C:\Users`)
 /// - a fully percent-encoded URL (no literal `scheme://`)
-/// - a space inside userinfo (`http://u:se cret@h`), which splits the span
+///
+/// A space inside userinfo ends the span there.  `http://u:se cret@h` becomes
+/// `<unparseable url> cret@h`: `http://u:se` has no host, and `cret@h` has no
+/// `scheme://`.
 pub fn scrub_urls_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -513,20 +522,12 @@ fn contains_at_marker(s: &str) -> bool {
 /// Hex digits are compared case-insensitively.  `4` and `0` have no letter
 /// forms, so only the spelling `%40` matches.  `%4A` is `J`, not `@`.
 fn last_at_marker(s: &str) -> Option<(usize, usize)> {
-    let b = s.as_bytes();
     let mut found = None;
     let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'@' {
-            found = Some((i, 1));
-            i += 1;
-        } else if i + 3 <= b.len()
-            && b[i] == b'%'
-            && b[i + 1].eq_ignore_ascii_case(&b'4')
-            && b[i + 2].eq_ignore_ascii_case(&b'0')
-        {
-            found = Some((i, 3));
-            i += 3;
+    while i < s.len() {
+        if let Some(len) = at_marker_len(s, i) {
+            found = Some((i, len));
+            i += len;
         } else {
             i += 1;
         }
@@ -534,12 +535,56 @@ fn last_at_marker(s: &str) -> Option<(usize, usize)> {
     found
 }
 
+/// Byte length of an `@` or `%40` starting at `i`.
+///
+/// Hex digits are compared case-insensitively.  `4` and `0` have no letter
+/// forms, so only `%40` matches.  `%4A` is `J`, not `@`.
+fn at_marker_len(text: &str, i: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    if b.get(i) == Some(&b'@') {
+        return Some(1);
+    }
+    if i + 3 <= b.len()
+        && b[i] == b'%'
+        && b[i + 1].eq_ignore_ascii_case(&b'4')
+        && b[i + 2].eq_ignore_ascii_case(&b'0')
+    {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Whitespace index after `from` when `@` or `%40` occurs before it.
+///
+/// `None` when whitespace (or the end, with no marker) comes first.  The end
+/// of the text is returned when a marker is present and there is no whitespace.
+fn end_at_whitespace_if_at_marker(text: &str, from: usize) -> Option<usize> {
+    let mut i = from;
+    let mut seen = false;
+    while i < text.len() {
+        let c = text[i..].chars().next()?;
+        if c.is_whitespace() {
+            return seen.then_some(i);
+        }
+        if let Some(len) = at_marker_len(text, i) {
+            seen = true;
+            i += len;
+        } else {
+            i += c.len_utf8();
+        }
+    }
+    seen.then_some(text.len())
+}
+
 /// End of the span that starts at a scheme, exclusive.
 ///
-/// A later `scheme://` does not start a new span until this URL's authority
-/// has ended.  Authority ends at the first `/`, `?`, `#`, or whitespace after
-/// `://`.  An `@` or `%40` before that stays inside the span, so
-/// [`redact_url_for_log`] returns `scheme://***` and the userinfo is not echoed.
+/// An `@` or `%40` anywhere before the next whitespace extends the span to
+/// that whitespace.  `/`, `?`, `#`, and a later `scheme://` are ignored, so
+/// [`redact_url_for_log`] returns `scheme://***`.
+///
+/// With no such marker, a later `scheme://` starts a new span only after the
+/// authority has ended, at the first `/`, `?`, `#`, or whitespace after `://`.
 fn url_span_end(text: &str, scheme_at: usize) -> usize {
     let Some(rel) = text[scheme_at..].find(':') else {
         return text.len();
@@ -549,6 +594,11 @@ fn url_span_end(text: &str, scheme_at: usize) -> usize {
         return text.len();
     };
     let mut i = colon + sep;
+    // `@` or `%40` anywhere before whitespace keeps the whole token, including
+    // a later `scheme://` that sits before the marker.
+    if let Some(end) = end_at_whitespace_if_at_marker(text, i) {
+        return end;
+    }
     let mut in_authority = true;
     while i < text.len() {
         let Some(c) = text[i..].chars().next() else {
@@ -1034,8 +1084,9 @@ mod tests {
         assert_eq!(comma, "postgres://***");
         assert_secrets_absent(&comma, &["p,ss", "ss@", "u:"]);
 
+        // `@` before whitespace keeps the second URL inside the first span.
         let glued = scrub_urls_in_text("http://a/x,http://u:secret@b/y");
-        assert_eq!(glued, "http://a/***http://***");
+        assert_eq!(glued, "http://***");
         assert_secrets_absent(&glued, &["secret", "u:"]);
 
         let paren = scrub_urls_in_text("err (http://u:12)x@h/) next");
@@ -1070,6 +1121,12 @@ mod tests {
         let digit = scrub_urls_in_text("1http://u:secret@h");
         assert_eq!(digit, "1http://***");
         assert_secrets_absent(&digit, &["secret", "u:"]);
+        let plus = scrub_urls_in_text("+http://u:secret@h");
+        assert_eq!(plus, "+http://***");
+        assert_secrets_absent(&plus, &["secret", "u:"]);
+        let dot = scrub_urls_in_text(".http://u:secret@h");
+        assert_eq!(dot, ".http://***");
+        assert_secrets_absent(&dot, &["secret", "u:"]);
 
         let backslash_pw = scrub_urls_in_text("postgres://admin:Pa55word:\\x@db/app");
         assert_eq!(backslash_pw, "postgres://***");
@@ -1099,6 +1156,28 @@ mod tests {
 
         let pair = scrub_urls_in_text("http://a.example/x https://b.example/y");
         assert_eq!(pair, "http://a.example/*** https://b.example/***");
+
+        // `@` after `/` or `?`, or a later `://`, still redacts the whole token.
+        let secrets = ["admin", "12", "pw", "u", "x", "99", "d"];
+        for raw in [
+            "postgres://admin:12/pw://y@h",
+            "http://u://x://y@h",
+            "http://u:99?x://d@h",
+        ] {
+            let out = scrub_urls_in_text(raw);
+            let scheme = raw.split_once("://").unwrap().0;
+            assert_eq!(out, format!("{scheme}://***"), "{raw}");
+            assert_secrets_absent(&out, &secrets);
+        }
+        let pkg = scrub_urls_in_text("https://host/pkg@1.2");
+        assert_eq!(pkg, "https://***");
+
+        let split = scrub_urls_in_text("http://a/x http://u:p@b");
+        assert_eq!(split, "http://a/*** http://***");
+        assert_secrets_absent(&split, &["u:p", "p@", ":p"]);
+
+        let spaced = scrub_urls_in_text("http://u:se cret@h");
+        assert_eq!(spaced, format!("{UNPARSEABLE_URL} cret@h"));
     }
 
     #[test]
