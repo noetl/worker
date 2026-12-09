@@ -310,21 +310,21 @@ pub const UNPARSEABLE_URL: &str = "<unparseable url>";
 ///
 /// Logs show the origin only.  Path, query, and fragment text is never copied
 /// into the result: a non-empty path, or any query or fragment, becomes
-/// `/***`.  An `@` anywhere after `://` — userinfo, a slash inside a password,
-/// or a path segment — is `scheme://***`.  No recognizable scheme, or a parse
-/// failure, is [`UNPARSEABLE_URL`].
+/// `/***`.  An `@` or `%40` anywhere after the scheme separator (`://`, `:/`,
+/// or `:\\`) is `scheme://***`.  That covers userinfo, a slash inside a
+/// password, a path segment, and a percent-encoded `@`.  No recognizable
+/// scheme, or a parse failure, is [`UNPARSEABLE_URL`].
 ///
 /// `strip_userinfo` in the NATS dial path is a different helper: it prepares
 /// an address for `connect` and, on a parse failure, returns the input
 /// unchanged.  Do not use it for logs.
 pub fn redact_url_for_log(raw: &str) -> String {
     let raw = raw.trim();
-    let Some(scheme_end) = scheme_name_end(raw, 0) else {
+    let Some((scheme, rest)) = split_after_scheme(raw) else {
         return UNPARSEABLE_URL.to_string();
     };
-    let after = &raw[scheme_end + 3..];
-    if after.contains('@') {
-        return format!("{}://***", raw[..scheme_end].to_ascii_lowercase());
+    if contains_at_marker(rest) {
+        return format!("{}://***", scheme.to_ascii_lowercase());
     }
     let Ok(url) = url::Url::parse(raw) else {
         return UNPARSEABLE_URL.to_string();
@@ -340,24 +340,11 @@ pub fn redact_url_for_log(raw: &str) -> String {
     format_origin(&url, mask)
 }
 
-/// MCP catalog endpoints.  Origin only: `scheme://host[:port]`, and `/***`
-/// when the path is non-empty.  Parsed with the `url` crate (no userinfo
-/// hoist).  A path `@` stays in the path and is then masked, so it is not
-/// promoted to the host.
+/// MCP catalog endpoints.  Same fail-closed rule as [`redact_url_for_log`]:
+/// `@` or `%40` after the scheme separator is `scheme://***`, otherwise the
+/// origin, with `/***` when anything followed the host.
 pub fn redact_mcp_endpoint_for_log(raw: &str) -> String {
-    let Ok(mut url) = url::Url::parse(raw.trim()) else {
-        return UNPARSEABLE_URL.to_string();
-    };
-    if (!url.username().is_empty() || url.password().is_some())
-        && (url.set_username("").is_err() || url.set_password(None).is_err())
-    {
-        return UNPARSEABLE_URL.to_string();
-    }
-    let path = url.path();
-    let mask = !path.is_empty() && path != "/";
-    url.set_query(None);
-    url.set_fragment(None);
-    format_origin(&url, mask)
+    redact_url_for_log(raw)
 }
 
 /// `scheme://host[:port]`, with `/***` when `mask` is set.  IPv6 hosts are
@@ -415,91 +402,194 @@ pub fn reqwest_without_url(err: reqwest::Error) -> reqwest::Error {
     err.without_url()
 }
 
-/// Replace every `scheme://` span in `text` with [`redact_url_for_log`].
+/// Replace URL and `user:secret@host` spans in `text`.
 ///
-/// A span starts at `[A-Za-z][A-Za-z0-9+.-]*://` and runs to the earliest of
-/// Unicode whitespace, the next `scheme://`, or the end of the text.  A
-/// trailing `)"'>]},` is peeled off and put back only when its opener is the
-/// character immediately before the scheme.  The walk is on char boundaries.
+/// Scheme spans are found by each `:` followed by `/` or `\`, then a backward
+/// walk over `[A-Za-z0-9+.-]`.  That is linear: a scheme-character run is
+/// walked at most once per colon.  It matches `scheme://`, `scheme:/`, and
+/// `scheme:\\`, including after a comma or a non-scheme prefix (`-http://`,
+/// `1http://`).  Each span runs to Unicode whitespace, the next scheme, or
+/// the end of the text.  A trailing `)"'>]}` is peeled off and put back only
+/// when its opener is the character immediately before the scheme.
+///
+/// After that, a whitespace-delimited token that contains `@` or `%40` with a
+/// `:` somewhere before it becomes `***@` plus the text after the last marker,
+/// cut at `/`, `?`, or `#`.  `alice@example.com` has no colon, so it stays.
+///
+/// A space inside userinfo (`http://u:se cret@h`) splits the token, so the
+/// password half cannot be tied back to the scheme.  That case is left as-is.
 pub fn scrub_urls_in_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let mut with_schemes = String::with_capacity(text.len());
     let mut i = 0;
     while let Some(scheme_at) = find_scheme(text, i) {
-        out.push_str(&text[i..scheme_at]);
+        with_schemes.push_str(&text[i..scheme_at]);
         let end = url_span_end(text, scheme_at);
         let span = &text[scheme_at..end];
         let (core, peeled) = peel_trailing_closer(text, scheme_at, span);
-        out.push_str(&redact_url_for_log(core));
-        out.push_str(peeled);
+        with_schemes.push_str(&redact_url_for_log(core));
+        with_schemes.push_str(peeled);
         i = end;
     }
-    out.push_str(&text[i..]);
-    out
+    with_schemes.push_str(&text[i..]);
+    redact_userinfo_tokens(&with_schemes)
 }
 
-/// Byte index of the next `scheme://` at or after `from` (a char boundary).
-///
-/// A match cannot start in the middle of a scheme (`ttp://` inside `http://`).
-/// It can start mid-token, including right after a comma.
+/// Next scheme start at or after `from`.  Searches colons, not every byte.
 fn find_scheme(text: &str, from: usize) -> Option<usize> {
-    let mut i = from;
-    while i < text.len() {
-        if scheme_name_end(text, i).is_some() && !preceded_by_scheme_char(text, i) {
-            return Some(i);
+    let mut search = from;
+    while search < text.len() {
+        let rel = text[search..].find(':')?;
+        let colon = search + rel;
+        if separator_len(text, colon).is_some() {
+            if let Some(start) = scheme_start_before_colon(text, colon) {
+                if start >= from {
+                    return Some(start);
+                }
+            }
         }
-        i += text[i..].chars().next()?.len_utf8();
+        search = colon + 1;
     }
     None
 }
 
-fn preceded_by_scheme_char(text: &str, at: usize) -> bool {
-    match text[..at].chars().next_back() {
-        Some(c) => c.is_ascii_alphanumeric() || c == '+' || c == '.' || c == '-',
-        None => false,
-    }
-}
-
-/// If `text[at..]` is `scheme://`, the byte index of the end of the scheme name.
-fn scheme_name_end(text: &str, at: usize) -> Option<usize> {
-    let rest = text.get(at..)?;
-    let mut chars = rest.char_indices();
-    let (_, first) = chars.next()?;
-    if !first.is_ascii_alphabetic() {
-        return None;
-    }
-    let mut end = first.len_utf8();
-    for (i, c) in chars {
-        if c.is_ascii_alphanumeric() || c == '+' || c == '.' || c == '-' {
-            end = i + c.len_utf8();
-        } else {
-            break;
-        }
-    }
-    if rest[end..].starts_with("://") {
-        Some(at + end)
+/// Bytes from `colon` through the separator: 3 for `://`, 2 for `:/` or `:\`.
+fn separator_len(text: &str, colon: usize) -> Option<usize> {
+    let after = text.get(colon + 1..)?;
+    if after.starts_with("//") {
+        Some(3)
+    } else if after.starts_with('/') || after.starts_with('\\') {
+        Some(2)
     } else {
         None
     }
 }
 
+/// Scheme start for the separator at `colon`, if the backward walk finds one.
+///
+/// The walk covers the `[A-Za-z0-9+.-]` run immediately before the colon, once.
+/// The scheme is the longest suffix of that run that starts with a letter, so
+/// `1http` and `-http` both yield `http`.
+fn scheme_start_before_colon(text: &str, colon: usize) -> Option<usize> {
+    separator_len(text, colon)?;
+    let mut start = colon;
+    while start > 0 {
+        let ch = text[..start].chars().next_back()?;
+        if is_scheme_char(ch) {
+            start -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let run = text.get(start..colon)?;
+    let rel = run.find(|c: char| c.is_ascii_alphabetic())?;
+    Some(start + rel)
+}
+
+fn is_scheme_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '+' || c == '.' || c == '-'
+}
+
+/// `(scheme, text after the separator)` when `raw` itself begins with a scheme.
+fn split_after_scheme(raw: &str) -> Option<(&str, &str)> {
+    let colon = raw.find(':')?;
+    let sep = separator_len(raw, colon)?;
+    let start = scheme_start_before_colon(raw, colon)?;
+    if start != 0 {
+        return None;
+    }
+    Some((&raw[..colon], &raw[colon + sep..]))
+}
+
+fn contains_at_marker(s: &str) -> bool {
+    last_at_marker(s).is_some()
+}
+
+/// Start index and byte length of the last `@` or `%40` (any hex case).
+fn last_at_marker(s: &str) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    let mut found = None;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'@' {
+            found = Some((i, 1));
+            i += 1;
+        } else if i + 3 <= b.len()
+            && b[i] == b'%'
+            && b[i + 1] == b'4'
+            && (b[i + 2] == b'0' || b[i + 2] == b'A' || b[i + 2] == b'a')
+        {
+            found = Some((i, 3));
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    found
+}
+
 /// End of the span that starts at a scheme, exclusive.
 fn url_span_end(text: &str, scheme_at: usize) -> usize {
-    let Some(first) = text[scheme_at..].chars().next() else {
+    let Some(rel) = text[scheme_at..].find(':') else {
         return text.len();
     };
-    let mut i = scheme_at + first.len_utf8();
+    let colon = scheme_at + rel;
+    let Some(sep) = separator_len(text, colon) else {
+        return text.len();
+    };
+    let mut i = colon + sep;
     while i < text.len() {
         let Some(c) = text[i..].chars().next() else {
             return text.len();
         };
-        if c.is_whitespace()
-            || (scheme_name_end(text, i).is_some() && !preceded_by_scheme_char(text, i))
-        {
+        if c.is_whitespace() {
             return i;
+        }
+        if c == ':' {
+            if let Some(next) = scheme_start_before_colon(text, i).filter(|next| *next > scheme_at)
+            {
+                return next;
+            }
         }
         i += c.len_utf8();
     }
     text.len()
+}
+
+/// `***@` plus the host-side text after the last `@` / `%40`, cut at `/ ? #`.
+///
+/// Tokens with no colon before the marker (plain emails) are unchanged.
+fn redact_userinfo_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut token_at: Option<usize> = None;
+    while i < text.len() {
+        let c = text[i..].chars().next().unwrap();
+        if c.is_whitespace() {
+            if let Some(start) = token_at.take() {
+                out.push_str(&redact_userinfo_token(&text[start..i]));
+            }
+            out.push(c);
+        } else if token_at.is_none() {
+            token_at = Some(i);
+        }
+        i += c.len_utf8();
+    }
+    if let Some(start) = token_at {
+        out.push_str(&redact_userinfo_token(&text[start..]));
+    }
+    out
+}
+
+fn redact_userinfo_token(token: &str) -> String {
+    let Some((at, len)) = last_at_marker(token) else {
+        return token.to_string();
+    };
+    if !token[..at].contains(':') {
+        return token.to_string();
+    }
+    let rest = &token[at + len..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    format!("***@{}", &rest[..end])
 }
 
 /// Peel one trailing closer when its opener is the char before the scheme.
@@ -870,6 +960,18 @@ mod tests {
                 "http://***",
                 &["1234", "%2F", "xyz"],
             ),
+            (
+                "nats://user%3Asecret%40host",
+                "nats://***",
+                &["secret", "%40", "%3A", "user"],
+            ),
+            (
+                "postgres://u%3Ap%40h/db",
+                "postgres://***",
+                &["%3A", "%40", "u%3A", "p%40"],
+            ),
+            ("http:/u:secret@h", "http://***", &["secret", "u:"]),
+            ("http:\\u:secret@h", "http://***", &["secret", "u:"]),
         ];
         for (raw, expect, secrets) in cases {
             let out = redact_url_for_log(raw);
@@ -971,35 +1073,85 @@ mod tests {
         let beside = scrub_urls_in_text("éhttp://u:s3cret@h/z");
         assert_eq!(beside, "éhttp://***");
         assert_secrets_absent(&beside, &["s3cret"]);
+
+        let dash = scrub_urls_in_text("-http://u:secret@h");
+        assert_eq!(dash, "-http://***");
+        assert_secrets_absent(&dash, &["secret", "u:"]);
+        let digit = scrub_urls_in_text("1http://u:secret@h");
+        assert_eq!(digit, "1http://***");
+        assert_secrets_absent(&digit, &["secret", "u:"]);
+
+        let one_slash = scrub_urls_in_text("http:/u:secret@h");
+        assert_eq!(one_slash, "http://***");
+        assert_secrets_absent(&one_slash, &["secret", "u:"]);
+        let backslash = scrub_urls_in_text("http:\\u:secret@h");
+        assert_eq!(backslash, "http://***");
+        assert_secrets_absent(&backslash, &["secret", "u:"]);
+
+        let bare = scrub_urls_in_text("cred u:secret@h done");
+        assert_eq!(bare, "cred ***@h done");
+        assert_secrets_absent(&bare, &["secret", "u:"]);
+        let mixed = scrub_urls_in_text("u:secret@http://h");
+        assert_eq!(mixed, "***@http:");
+        assert_secrets_absent(&mixed, &["secret"]);
+
+        let mail = "ping alice@example.com today";
+        assert_eq!(scrub_urls_in_text(mail), mail);
     }
 
     #[test]
-    fn redact_mcp_endpoint_keeps_origin_and_hides_the_path() {
-        assert_eq!(
-            redact_mcp_endpoint_for_log(
-                "http://user:s3cret@noetl.example:8082/ehgraph/token-s3cret/mcp?token=t"
-            ),
-            "http://noetl.example:8082/***"
+    fn scrub_urls_in_text_scans_a_large_blob_linearly() {
+        let blob = "a".repeat(200_000);
+        let started = std::time::Instant::now();
+        let out = scrub_urls_in_text(&blob);
+        let elapsed = started.elapsed();
+        assert_eq!(out, blob);
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "alphanumeric scan took {elapsed:?}"
         );
+        let colons = "ab:".repeat(70_000);
+        let started = std::time::Instant::now();
+        let out = scrub_urls_in_text(&colons);
+        let elapsed = started.elapsed();
+        assert_eq!(out, colons);
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "colon scan took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn redact_mcp_endpoint_uses_the_fail_closed_core() {
+        let slash = redact_mcp_endpoint_for_log("https://admin:1234/xyz@mcp.example/mcp");
+        assert_eq!(slash, "https://***");
+        assert_secrets_absent(&slash, &["1234", "xyz", "admin", "mcp.example"]);
+
+        let path = redact_mcp_endpoint_for_log("https://mcp.example/session/@s3cret/mcp");
+        assert_eq!(path, "https://***");
+        assert_secrets_absent(&path, &["s3cret", "mcp.example"]);
+
+        let port = redact_mcp_endpoint_for_log("https://mcp.example:8443/session/@s3cret/mcp");
+        assert_eq!(port, "https://***");
+        assert_secrets_absent(&port, &["s3cret", "8443", "mcp.example"]);
+
+        let ipv6 = redact_mcp_endpoint_for_log("http://[::1]:8443/a/@s/b");
+        assert_eq!(ipv6, "http://***");
+        assert_secrets_absent(&ipv6, &["::1", "8443", "@s"]);
+
         assert_eq!(
             redact_mcp_endpoint_for_log("https://h/mcp"),
             "https://h/***"
         );
-        // An empty path (`/` after the parser normalizes it) is not `/***`.
         assert_eq!(
             redact_mcp_endpoint_for_log("http://noetl.example:8082"),
-            "http://noetl.example:8082"
-        );
-        assert_eq!(
-            redact_mcp_endpoint_for_log("http://noetl.example:8082/"),
             "http://noetl.example:8082"
         );
         assert_eq!(
             redact_mcp_endpoint_for_log("http://[2001:db8::1]:9090/mcp"),
             "http://[2001:db8::1]:9090/***"
         );
-        let garbage = redact_mcp_endpoint_for_log("not a url");
-        assert_eq!(garbage, UNPARSEABLE_URL);
+        assert_eq!(redact_mcp_endpoint_for_log("not a url"), UNPARSEABLE_URL);
     }
 
     #[tokio::test]
