@@ -845,10 +845,12 @@ async fn connect_jetstream(nats_url: &str) -> Result<async_nats::jetstream::Cont
             opts = opts.token(token);
         }
     }
-    let client = opts
-        .connect(dial.clone())
-        .await
-        .with_context(|| format!("spool NATS connect to '{dial}'"))?;
+    let client = opts.connect(dial.clone()).await.with_context(|| {
+        format!(
+            "spool NATS connect to '{}'",
+            crate::scrub::redact_url_for_log(&dial)
+        )
+    })?;
     Ok(async_nats::jetstream::new(client))
 }
 

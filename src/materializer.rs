@@ -409,7 +409,7 @@ async fn run_loop_nats(config: MaterializerConfig) -> Result<()> {
         stream = %config.stream,
         consumer = %config.consumer,
         batch = config.batch,
-        server_url = %config.server_url,
+        server_url = %crate::scrub::redact_url_for_log(&config.server_url),
         fault_fail_first = config.fault_fail_first,
         "CQRS event materializer started (ack-after-materialize, deferred ack)"
     );

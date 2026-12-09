@@ -298,6 +298,53 @@ pub fn scrub_cloned(value: &serde_json::Value) -> serde_json::Value {
     clone
 }
 
+/// Placeholder for a value that must not be logged as itself.
+///
+/// Used when [`redact_url_for_log`] cannot produce a host-bearing URL.
+/// Callers log this constant and never the raw input: a failed parse, or a
+/// cannot-be-a-base parse such as `user:secret@host`, would otherwise print
+/// the secret.
+pub const UNPARSEABLE_URL: &str = "<unparseable url>";
+
+/// Log-safe form of a URL (audit F15).
+///
+/// Keeps the scheme, host, port, and path.  Any userinfo (`user:pass@`) is
+/// replaced with `***@`.  The query string and the fragment are dropped:
+/// both are common places for tokens (`?access_token=`, `#token=`).
+///
+/// A value [`url::Url`] cannot parse, or that parses without a host, becomes
+/// [`UNPARSEABLE_URL`].  The raw string is never returned.  `strip_userinfo`
+/// in the NATS dial path is a different helper: it prepares an address for
+/// `connect` and, on a parse failure, returns the input unchanged.  Do not
+/// use it for logs.
+///
+/// Serialization is the `url` crate's own, so a plain URL is unchanged apart
+/// from that normalization (scheme and host case, default ports, an empty
+/// HTTP path gaining a trailing `/`).
+pub fn redact_url_for_log(raw: &str) -> String {
+    let Ok(mut url) = url::Url::parse(raw.trim()) else {
+        return UNPARSEABLE_URL.to_string();
+    };
+    // `user:secret@host` parses as a cannot-be-a-base URL (scheme `user`,
+    // secret in the path).  A connection URL we are willing to log has a host.
+    if url.host_str().is_none_or(|h| h.is_empty()) {
+        return UNPARSEABLE_URL.to_string();
+    }
+    let has_userinfo = !url.username().is_empty() || url.password().is_some();
+    if has_userinfo && (url.set_username("***").is_err() || url.set_password(None).is_err()) {
+        return UNPARSEABLE_URL.to_string();
+    }
+    url.set_query(None);
+    url.set_fragment(None);
+    let redacted = url.to_string();
+    // `***` is unreserved in userinfo, so the serializer must keep the marker
+    // literal.  If it did not, the password may still be in the string.
+    if has_userinfo && !redacted.contains("***@") {
+        return UNPARSEABLE_URL.to_string();
+    }
+    redacted
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -552,5 +599,117 @@ mod tests {
         assert_eq!(row0["user"], "alice");
         assert_eq!(row0["password"], REDACTED);
         assert_eq!(row0["role"], "admin");
+    }
+
+    // --- redact_url_for_log (audit F15) ---
+
+    #[test]
+    fn redact_url_for_log_replaces_userinfo() {
+        let http = redact_url_for_log("https://alice:s3cret@noetl.example:8443/api");
+        assert_eq!(http, "https://***@noetl.example:8443/api");
+        assert!(!http.contains("alice"));
+        assert!(!http.contains("s3cret"));
+
+        // Username only, and a password with no username, are both userinfo.
+        assert_eq!(
+            redact_url_for_log("http://alice@noetl.example/api"),
+            "http://***@noetl.example/api"
+        );
+        let pass_only = redact_url_for_log("http://:s3cret@noetl.example:8082/api");
+        assert_eq!(pass_only, "http://***@noetl.example:8082/api");
+        assert!(!pass_only.contains("s3cret"));
+
+        // NATS and database URLs use the same shape.
+        let nats = redact_url_for_log("nats://noetl:s3cret@nats.example:4222");
+        assert_eq!(nats, "nats://***@nats.example:4222");
+        assert!(!nats.contains("s3cret"));
+        let pg = redact_url_for_log("postgres://dbuser:s3cret@db.example:5432/app");
+        assert_eq!(pg, "postgres://***@db.example:5432/app");
+        assert!(!pg.contains("dbuser"));
+        assert!(!pg.contains("s3cret"));
+    }
+
+    #[test]
+    fn redact_url_for_log_drops_query_and_fragment() {
+        let out = redact_url_for_log(
+            "http://noetl.example:8082/api/v1?access_token=s3cret&x=1#frag-s3cret",
+        );
+        assert_eq!(out, "http://noetl.example:8082/api/v1");
+        assert!(!out.contains('?'));
+        assert!(!out.contains('#'));
+        assert!(!out.contains("access_token"));
+        assert!(!out.contains("s3cret"));
+        assert!(!out.contains("frag"));
+
+        // Userinfo and a query together: both go, host and path stay.
+        let both = redact_url_for_log("https://alice:s3cret@noetl.example/hook?token=s3cret#x");
+        assert_eq!(both, "https://***@noetl.example/hook");
+        assert!(!both.contains("alice"));
+        assert!(!both.contains("s3cret"));
+        assert!(!both.contains("token"));
+    }
+
+    #[test]
+    fn redact_url_for_log_leaves_a_plain_url_apart_from_normalization() {
+        // Already in the form the parser serializes: unchanged.
+        let plain = "http://noetl.example:8082/api/v1";
+        assert_eq!(redact_url_for_log(plain), plain);
+        assert_eq!(
+            redact_url_for_log("nats://nats.example:4222"),
+            "nats://nats.example:4222"
+        );
+
+        // Normalization only: scheme and host case, and an empty HTTP path
+        // gains the trailing slash the parser emits.
+        assert_eq!(
+            redact_url_for_log("HTTP://Noetl.Example:8082"),
+            "http://noetl.example:8082/"
+        );
+        // Default port is omitted.
+        assert_eq!(
+            redact_url_for_log("https://noetl.example:443/api"),
+            "https://noetl.example/api"
+        );
+    }
+
+    #[test]
+    fn redact_url_for_log_keeps_ipv6_host_and_port() {
+        assert_eq!(
+            redact_url_for_log("http://[2001:db8::1]:8082/health"),
+            "http://[2001:db8::1]:8082/health"
+        );
+        assert_eq!(
+            redact_url_for_log("http://[::1]:9090/metrics"),
+            "http://[::1]:9090/metrics"
+        );
+        let with_secret =
+            redact_url_for_log("http://alice:s3cret@[2001:db8::1]:8082/health?token=s3cret#frag");
+        assert_eq!(with_secret, "http://***@[2001:db8::1]:8082/health");
+        assert!(with_secret.contains("[2001:db8::1]:8082"));
+        assert!(!with_secret.contains("s3cret"));
+        assert!(!with_secret.contains("alice"));
+        assert!(!with_secret.contains("token"));
+    }
+
+    #[test]
+    fn redact_url_for_log_garbage_is_not_the_raw_string() {
+        // Parse failures, and cannot-be-a-base values whose "path" would
+        // otherwise be the secret (`user:s3cret@host` is scheme `user`).
+        let samples = [
+            "",
+            "   ",
+            "not a url",
+            "://missing-scheme",
+            "http://",
+            "http://[::1",
+            "user:s3cret@host",
+            "/api?token=s3cret",
+        ];
+        for raw in samples {
+            let out = redact_url_for_log(raw);
+            assert_eq!(out, UNPARSEABLE_URL, "input {raw:?} produced {out:?}");
+            assert!(!out.contains("s3cret"));
+            assert_ne!(out, raw);
+        }
     }
 }

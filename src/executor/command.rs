@@ -707,13 +707,16 @@ impl CommandExecutor {
         // alias: an unregistered or malformed resource fails the step terminally,
         // a catalog outage retries within the server-outage budget.
         match resolve_mcp_server_through_outage(&mut tool_config_value, &dispatch_client).await {
-            Ok(Some((path, endpoint))) => tracing::info!(
-                execution_id = command.execution_id,
-                step = %command.step,
-                server = %path,
-                endpoint = %endpoint,
-                "Resolved mcp catalog server for tool dispatch"
-            ),
+            Ok(Some((path, endpoint))) => {
+                let endpoint = crate::scrub::redact_url_for_log(&endpoint);
+                tracing::info!(
+                    execution_id = command.execution_id,
+                    step = %command.step,
+                    server = %path,
+                    endpoint = %endpoint,
+                    "Resolved mcp catalog server for tool dispatch"
+                );
+            }
             Ok(None) => {}
             Err(e) => {
                 record_metric(true);

@@ -6,6 +6,7 @@
 use anyhow::Result;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
+use noetl_worker::scrub::redact_url_for_log;
 use noetl_worker::{SubscriptionRuntime, Worker, WorkerConfig};
 
 #[tokio::main]
@@ -76,7 +77,7 @@ async fn main() -> Result<()> {
     if mode == "subscription" {
         tracing::info!(
             worker_id = %config.worker_id,
-            server_url = %config.server_url,
+            server_url = %redact_url_for_log(&config.server_url),
             subscription_path = %std::env::var("NOETL_SUBSCRIPTION_PATH").unwrap_or_default(),
             "Starting NoETL Subscription Runtime (Mode B)"
         );
@@ -92,7 +93,7 @@ async fn main() -> Result<()> {
     tracing::info!(
         worker_id = %config.worker_id,
         pool_name = %config.pool_name,
-        server_url = %config.server_url,
+        server_url = %redact_url_for_log(&config.server_url),
         "Starting NoETL Worker Pool"
     );
 
