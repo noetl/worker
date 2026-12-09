@@ -405,9 +405,12 @@ pub fn reqwest_without_url(err: reqwest::Error) -> reqwest::Error {
 /// Replace `scheme://` spans in `text`.
 ///
 /// Spans are found by each `:` followed by `//`, then a backward walk over
-/// `[A-Za-z0-9+.-]`.  That is linear: a scheme-character run is walked at
-/// most once per colon.  It matches `scheme://` after a comma or a
-/// non-scheme prefix (`-http://`, `1http://`, `+http://`, `.http://`).
+/// `[A-Za-z0-9+.-]`.  The scan is linear.  Each whitespace-delimited token is
+/// examined once for `@` or `%40`, and that `token_end` / `token_has_marker`
+/// pair is reused for every later `scheme://` in the token.  A scheme-character
+/// run is still walked at most once per colon.  It matches `scheme://` after
+/// a comma or a non-scheme prefix (`-http://`, `1http://`, `+http://`,
+/// `.http://`).
 ///
 /// After `scheme://`, an `@` or `%40` anywhere before the next Unicode
 /// whitespace extends the span to that whitespace.  `/`, `?`, `#`, and a
@@ -429,15 +432,30 @@ pub fn reqwest_without_url(err: reqwest::Error) -> reqwest::Error {
 /// - single-slash and backslash forms (`http:/...`, `http:\...`, `C:\Users`)
 /// - a fully percent-encoded URL (no literal `scheme://`)
 ///
-/// A space inside userinfo ends the span there.  `http://u:se cret@h` becomes
-/// `<unparseable url> cret@h`: `http://u:se` has no host, and `cret@h` has no
-/// `scheme://`.
+/// Unicode whitespace inside userinfo ends the span there, not only an ASCII
+/// space.  `http://u:se cret@h` becomes `<unparseable url> cret@h`: the scheme
+/// half has no host, and `cret@h` has no `scheme://`.  A numeric password split
+/// the same way parses as host and port and is echoed, as in
+/// `http://admin:1234 5678@h`.  Over-redaction, such as `https://host/pkg@1.2`
+/// becoming `https://***`, also applies to the error text stored on
+/// `call.error` and `command.failed`.
 pub fn scrub_urls_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
+    // One pass per whitespace-delimited token.  Later schemes in that token
+    // reuse the cached end and marker bit instead of scanning to whitespace again.
+    let mut token_end = 0usize;
+    let mut token_has_marker = false;
     while let Some(scheme_at) = find_scheme(text, i) {
+        if scheme_at >= token_end {
+            (token_end, token_has_marker) = token_marker(text, scheme_at);
+        }
         out.push_str(&text[i..scheme_at]);
-        let end = url_span_end(text, scheme_at);
+        let end = if token_has_marker {
+            token_end
+        } else {
+            url_span_end(text, scheme_at, token_end)
+        };
         let span = &text[scheme_at..end];
         let (core, peeled) = peel_trailing_closer(text, scheme_at, span);
         out.push_str(&redact_url_for_log(core));
@@ -555,54 +573,73 @@ fn at_marker_len(text: &str, i: usize) -> Option<usize> {
     }
 }
 
-/// Whitespace index after `from` when `@` or `%40` occurs before it.
+/// `(token_end, token_has_marker)` for the whitespace-delimited token that
+/// contains `from`.
 ///
-/// `None` when whitespace (or the end, with no marker) comes first.  The end
-/// of the text is returned when a marker is present and there is no whitespace.
-fn end_at_whitespace_if_at_marker(text: &str, from: usize) -> Option<usize> {
+/// `token_end` is the next Unicode whitespace, or `text.len()`.  The marker
+/// bit is `@` or `%40` anywhere in `[from, token_end)`.  Each byte is visited
+/// once; the caller caches the pair for every later scheme in the token.
+fn token_marker(text: &str, from: usize) -> (usize, bool) {
     let mut i = from;
-    let mut seen = false;
-    while i < text.len() {
-        let c = text[i..].chars().next()?;
+    let mut has_marker = false;
+    let mut scanned = 0usize;
+    let found = loop {
+        if i >= text.len() {
+            break (text.len(), has_marker);
+        }
+        let Some(c) = text[i..].chars().next() else {
+            break (text.len(), has_marker);
+        };
         if c.is_whitespace() {
-            return seen.then_some(i);
+            break (i, has_marker);
         }
         if let Some(len) = at_marker_len(text, i) {
-            seen = true;
+            has_marker = true;
             i += len;
+            scanned += len;
         } else {
-            i += c.len_utf8();
+            let len = c.len_utf8();
+            i += len;
+            scanned += len;
         }
-    }
-    seen.then_some(text.len())
+    };
+    record_token_scan(scanned);
+    found
 }
 
-/// End of the span that starts at a scheme, exclusive.
+#[cfg(test)]
+thread_local! {
+    static TOKEN_SCAN_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn record_token_scan(nbytes: usize) {
+    #[cfg(test)]
+    TOKEN_SCAN_BYTES.with(|c| c.set(c.get().saturating_add(nbytes as u64)));
+    #[cfg(not(test))]
+    let _ = nbytes;
+}
+
+/// End of the span that starts at a scheme, exclusive, when the cached token
+/// has no `@` or `%40`.
 ///
-/// An `@` or `%40` anywhere before the next whitespace extends the span to
-/// that whitespace.  `/`, `?`, `#`, and a later `scheme://` are ignored, so
-/// [`redact_url_for_log`] returns `scheme://***`.
-///
-/// With no such marker, a later `scheme://` starts a new span only after the
-/// authority has ended, at the first `/`, `?`, `#`, or whitespace after `://`.
-fn url_span_end(text: &str, scheme_at: usize) -> usize {
+/// A later `scheme://` starts a new span only after the authority has ended,
+/// at the first `/`, `?`, `#`, or whitespace after `://`.  `limit` is the
+/// cached token end, so this walk does not rescan the rest of the token.
+/// When the token does contain a marker, the caller extends the span to
+/// `limit` instead, and [`redact_url_for_log`] returns `scheme://***`.
+fn url_span_end(text: &str, scheme_at: usize, limit: usize) -> usize {
     let Some(rel) = text[scheme_at..].find(':') else {
-        return text.len();
+        return limit.min(text.len());
     };
     let colon = scheme_at + rel;
     let Some(sep) = separator_len(text, colon) else {
-        return text.len();
+        return limit.min(text.len());
     };
     let mut i = colon + sep;
-    // `@` or `%40` anywhere before whitespace keeps the whole token, including
-    // a later `scheme://` that sits before the marker.
-    if let Some(end) = end_at_whitespace_if_at_marker(text, i) {
-        return end;
-    }
     let mut in_authority = true;
-    while i < text.len() {
+    while i < limit && i < text.len() {
         let Some(c) = text[i..].chars().next() else {
-            return text.len();
+            return limit.min(text.len());
         };
         if c.is_whitespace() {
             return i;
@@ -619,7 +656,7 @@ fn url_span_end(text: &str, scheme_at: usize) -> usize {
         }
         i += c.len_utf8();
     }
-    text.len()
+    limit.min(text.len())
 }
 
 /// Peel one trailing closer when its opener is the char before the scheme.
@@ -1178,6 +1215,11 @@ mod tests {
 
         let spaced = scrub_urls_in_text("http://u:se cret@h");
         assert_eq!(spaced, format!("{UNPARSEABLE_URL} cret@h"));
+        let nbsp_pw = scrub_urls_in_text("http://u:se\u{00A0}cret@h");
+        assert_eq!(nbsp_pw, format!("{UNPARSEABLE_URL}\u{00A0}cret@h"));
+        // `1234` parses as a port, so the split password is echoed.
+        let numeric = "http://admin:1234 5678@h";
+        assert_eq!(scrub_urls_in_text(numeric), numeric);
     }
 
     #[test]
@@ -1201,23 +1243,48 @@ mod tests {
 
     #[test]
     fn scrub_urls_in_text_scans_a_large_blob_linearly() {
-        let blob = "a".repeat(200_000);
+        // A per-scheme rescan to the next whitespace is quadratic.  Both inputs
+        // are about 200 KB of `scheme://` with no `@` and no whitespace, so the
+        // token scan must visit each byte once.
+        let comma = "http://h/x,".repeat(20_000);
+        let glued = "http://h/x".repeat(22_222);
+        assert!(comma.len() >= 199_000 && glued.len() >= 199_000);
+
+        TOKEN_SCAN_BYTES.with(|c| c.set(0));
         let started = std::time::Instant::now();
-        let out = scrub_urls_in_text(&blob);
-        let elapsed = started.elapsed();
-        assert_eq!(out, blob);
+        let comma_out = scrub_urls_in_text(&comma);
+        let comma_elapsed = started.elapsed();
+        let comma_steps = TOKEN_SCAN_BYTES.with(|c| c.get());
+        assert_eq!(comma_out, "http://h/***".repeat(20_000));
         assert!(
-            elapsed < std::time::Duration::from_millis(50),
-            "alphanumeric scan took {elapsed:?}"
+            comma_steps <= comma.len() as u64,
+            "comma list visited {comma_steps} bytes of {}",
+            comma.len()
         );
-        let colons = "ab:".repeat(70_000);
-        let started = std::time::Instant::now();
-        let out = scrub_urls_in_text(&colons);
-        let elapsed = started.elapsed();
-        assert_eq!(out, colons);
         assert!(
-            elapsed < std::time::Duration::from_millis(50),
-            "colon scan took {elapsed:?}"
+            comma_elapsed < std::time::Duration::from_millis(500),
+            "comma list took {comma_elapsed:?}"
+        );
+
+        // `x` is a scheme character, so the next scheme is `xhttp`, not `http`.
+        TOKEN_SCAN_BYTES.with(|c| c.set(0));
+        let started = std::time::Instant::now();
+        let glued_out = scrub_urls_in_text(&glued);
+        let glued_elapsed = started.elapsed();
+        let glued_steps = TOKEN_SCAN_BYTES.with(|c| c.get());
+        assert!(
+            glued_out.starts_with("http://hxhttp://h"),
+            "{glued_out:.40}"
+        );
+        assert_eq!(glued_out.matches("http://h").count(), 22_222);
+        assert!(
+            glued_steps <= glued.len() as u64,
+            "glued list visited {glued_steps} bytes of {}",
+            glued.len()
+        );
+        assert!(
+            glued_elapsed < std::time::Duration::from_millis(500),
+            "glued list took {glued_elapsed:?}"
         );
     }
 
