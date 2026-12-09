@@ -115,7 +115,7 @@ pub async fn stage(client: &ControlPlaneClient, canonical_uri: &str, payload: &V
             tracing::warn!(
                 execution_id = eid,
                 object_key = %key,
-                error = %e,
+                error = %crate::scrub::error_for_log(e.as_ref()),
                 "producer-stage object_put failed (best-effort; materializer covers it)"
             );
         }

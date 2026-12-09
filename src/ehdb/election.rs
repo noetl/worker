@@ -514,7 +514,7 @@ pub fn spawn(shard: u32) -> bool {
             // boot over it is a worse outcome than one that boots unelected.
             tracing::error!(
                 shard,
-                error = %e,
+                error = %crate::scrub::error_for_log(&e),
                 "EHDB shard election is enabled but its Kubernetes lease store \
                  could not be built — continuing WITHOUT an election. Every epoch \
                  stays 0 and single-writer rests on StatefulSet replicas:1 alone; \
@@ -592,7 +592,7 @@ pub fn spawn(shard: u32) -> bool {
         }
     });
     if let Err(e) = spawned {
-        tracing::error!(shard, error = %e, "could not spawn the EHDB election thread");
+        tracing::error!(shard, error = %crate::scrub::error_for_log(&e), "could not spawn the EHDB election thread");
         return false;
     }
     true

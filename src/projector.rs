@@ -200,7 +200,7 @@ pub(crate) fn advance_fully_succeeded(reply: &serde_json::Value) -> bool {
 pub fn spawn(config: ProjectorConfig) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(e) = run_loop(config).await {
-            tracing::error!(error = %e, "projector loop exited with error");
+            tracing::error!(error = %crate::scrub::error_for_log(e.as_ref()), "projector loop exited with error");
         }
     })
 }
@@ -306,6 +306,7 @@ async fn advance(
         .json(&serde_json::json!({ "execution_ids": execution_ids }))
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("projection/advance request failed")?;
     let status = resp.status();
     if !status.is_success() {
@@ -316,7 +317,10 @@ async fn advance(
             body
         ));
     }
-    resp.json().await.context("projection/advance decode")
+    resp.json()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("projection/advance decode")
 }
 
 /// The drain → advance → ack loop.
@@ -455,7 +459,7 @@ async fn run_loop(config: ProjectorConfig) -> Result<()> {
                 );
                 tracing::warn!(
                     drained,
-                    error = %e,
+                    error = %crate::scrub::error_for_log(e.as_ref()),
                     "projector advance failed; batch NOT acked, will redeliver"
                 );
                 tokio::time::sleep(config.error_backoff).await;

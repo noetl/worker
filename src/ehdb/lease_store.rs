@@ -314,10 +314,12 @@ impl KubeLeaseStore {
 
     fn send(&self, req: reqwest::RequestBuilder) -> Result<(reqwest::StatusCode, String)> {
         self.rt.block_on(async move {
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| EhdbError::Storage(format!("k8s request failed: {e}")))?;
+            let resp = req.send().await.map_err(|e| {
+                EhdbError::Storage(format!(
+                    "k8s request failed: {}",
+                    crate::scrub::error_for_log(&e)
+                ))
+            })?;
             let status = resp.status();
             // ⭐ δ, free. Every renewal is already a round-trip to the API
             // server, and its `Date` header is a reading of the SAME reference
@@ -325,10 +327,12 @@ impl KubeLeaseStore {
             // failover bound needs and the one thing about it that was never
             // measured. It was being discarded.
             note_clock_offset(resp.headers().get(reqwest::header::DATE));
-            let text = resp
-                .text()
-                .await
-                .map_err(|e| EhdbError::Storage(format!("read k8s response: {e}")))?;
+            let text = resp.text().await.map_err(|e| {
+                EhdbError::Storage(format!(
+                    "read k8s response: {}",
+                    crate::scrub::error_for_log(&e)
+                ))
+            })?;
             Ok((status, text))
         })
     }

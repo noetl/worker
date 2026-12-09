@@ -326,7 +326,7 @@ impl CommandExecutor {
                 // lazily load it (paying the cold compile then).
                 tracing::warn!(
                     plugin = ORCHESTRATE_PLUGIN_PATH,
-                    error = %e,
+                    error = %crate::scrub::error_for_log(&e),
                     "boot warmup: orchestrate plug-in warm failed (non-fatal; first dispatch will lazy-load)"
                 );
                 false
@@ -707,13 +707,16 @@ impl CommandExecutor {
         // alias: an unregistered or malformed resource fails the step terminally,
         // a catalog outage retries within the server-outage budget.
         match resolve_mcp_server_through_outage(&mut tool_config_value, &dispatch_client).await {
-            Ok(Some((path, endpoint))) => tracing::info!(
-                execution_id = command.execution_id,
-                step = %command.step,
-                server = %path,
-                endpoint = %endpoint,
-                "Resolved mcp catalog server for tool dispatch"
-            ),
+            Ok(Some((path, endpoint))) => {
+                let endpoint = crate::scrub::redact_mcp_endpoint_for_log(&endpoint);
+                tracing::info!(
+                    execution_id = command.execution_id,
+                    step = %command.step,
+                    server = %path,
+                    endpoint = %endpoint,
+                    "Resolved mcp catalog server for tool dispatch"
+                );
+            }
             Ok(None) => {}
             Err(e) => {
                 record_metric(true);
@@ -946,7 +949,7 @@ impl CommandExecutor {
                         tracing::warn!(
                             execution_id = command.execution_id,
                             step = %command.step,
-                            error = %e,
+                            error = %crate::scrub::error_for_log(&e),
                             "Failed to serialise tool result for inline context; falling back to status-only payload",
                         );
                         serde_json::json!({ "status": result.status.to_string() })
@@ -1234,7 +1237,7 @@ impl CommandExecutor {
                     serde_json::json!({
                         "command_id": command.command_id.clone(),
                         "call_index": ctx.call_index,
-                        "error": format!("{e:#}"),
+                        "error": crate::scrub::error_chain_for_log(&e),
                     }),
                 )
                 .await?;
@@ -1249,7 +1252,7 @@ impl CommandExecutor {
                     command.attempts,
                     serde_json::json!({
                         "command_id": command.command_id.clone(),
-                        "error": format!("{e:#}"),
+                        "error": crate::scrub::error_chain_for_log(&e),
                     }),
                 )
                 .await?;
@@ -1515,7 +1518,15 @@ impl CommandExecutor {
         context: serde_json::Value,
         event_id: i64,
     ) -> Result<()> {
-        let event = self.build_event(event_type, step, status, execution_id, attempts, context, event_id);
+        let event = self.build_event(
+            event_type,
+            step,
+            status,
+            execution_id,
+            attempts,
+            context,
+            event_id,
+        );
 
         let emit_start = std::time::Instant::now();
         let result = client.emit_event_with_retry(event, 3).await;
@@ -1565,7 +1576,15 @@ impl CommandExecutor {
         context: serde_json::Value,
         event_id: i64,
     ) -> Result<()> {
-        let terminal = self.build_event(terminal_event, step, status, execution_id, attempts, context, event_id);
+        let terminal = self.build_event(
+            terminal_event,
+            step,
+            status,
+            execution_id,
+            attempts,
+            context,
+            event_id,
+        );
         if terminal_event == "command.completed" {
             let emit_start = std::time::Instant::now();
             let pair = [call_done, terminal];
@@ -1667,7 +1686,7 @@ impl CommandExecutor {
                             execution_id,
                             step = %step,
                             job_name = %job_name,
-                            error = %e,
+                            error = %crate::scrub::error_for_log(&e),
                             "container poll failed; emitting FAILED resume so the execution does not hang",
                         );
                         let ctx = serde_json::json!({
@@ -1708,7 +1727,7 @@ impl CommandExecutor {
                     tracing::error!(
                         execution_id,
                         step = %step,
-                        error = %e,
+                        error = %crate::scrub::error_for_log(e.as_ref()),
                         "container poll: failed to emit resume call.done after retries",
                     );
                 } else {
@@ -1781,7 +1800,7 @@ impl CommandExecutor {
                     // field — so an operator saw that a tool config was bad
                     // but not which key, and had to bisect the YAML by hand
                     // to find it (noetl/ai-meta#250).
-                    "error": format!("{error:#}"),
+                    "error": crate::scrub::error_chain_for_log(error.as_ref()),
                 }),
             )
             .await?;
@@ -1797,7 +1816,7 @@ impl CommandExecutor {
                 command.attempts,
                 serde_json::json!({
                     "command_id": command.command_id.clone(),
-                    "error": format!("{error:#}"),
+                    "error": crate::scrub::error_chain_for_log(error.as_ref()),
                 }),
             )
             .await?;
@@ -1807,7 +1826,7 @@ impl CommandExecutor {
                 command_id = %command.command_id,
                 step = %command.step,
                 attempts = command.attempts,
-                error = %error,
+                error = %crate::scrub::error_for_log(error.as_ref()),
                 "Pre-dispatch failure is terminal; emitted call.error + command.failed so the execution fails cleanly instead of hanging at command.started",
             );
         } else {
@@ -1816,7 +1835,7 @@ impl CommandExecutor {
                 command_id = %command.command_id,
                 step = %command.step,
                 attempts = command.attempts,
-                error = %error,
+                error = %crate::scrub::error_for_log(error.as_ref()),
                 "Pre-dispatch failure is transient (retryable); no terminal call.error emitted, leaving retry to the command path",
             );
         }
@@ -1872,7 +1891,7 @@ impl super::agent_host::TurnSink for AgentEventSink<'_> {
                 execution_id = self.command.execution_id,
                 step = %self.command.step,
                 event_type,
-                error = %e,
+                error = %crate::scrub::error_for_log(e.as_ref()),
                 "agent turn record not emitted"
             );
         }
@@ -1957,7 +1976,7 @@ async fn resolve_mcp_server_through_outage(
             Err(e) if !e.is_terminal() && started.elapsed() < budget => {
                 tracing::warn!(
                     waited_ms = started.elapsed().as_millis() as u64,
-                    error = %e,
+                    error = %crate::scrub::error_for_log(&e),
                     "mcp catalog server lookup failed transiently, retrying"
                 );
                 tokio::time::sleep(delay).await;
@@ -2003,7 +2022,7 @@ async fn resolve_auth_alias_through_outage(
                 tracing::warn!(
                     execution_id,
                     waited_ms = started.elapsed().as_millis() as u64,
-                    error = %e,
+                    error = %crate::scrub::error_for_log(&e),
                     "Credential lookup failed transiently, retrying"
                 );
                 tokio::time::sleep(delay).await;
@@ -2604,10 +2623,10 @@ impl CommandExecutor {
             )
             .await
             .map_err(|e| {
-                    noetl_tools::error::ToolError::ExecutionFailed(format!(
-                        "wasm dispatch {path}@{version} ({entry}): {e}"
-                    ))
-                })?
+                noetl_tools::error::ToolError::ExecutionFailed(format!(
+                    "wasm dispatch {path}@{version} ({entry}): {e}"
+                ))
+            })?
         };
         Ok(plugin_outcome_to_tool_result(output, &report))
     }
@@ -3054,12 +3073,15 @@ impl CommandExecutor {
             Err(e) => {
                 // The claim lapses after NOETL_LOCAL_DRIVE_CLAIM_TTL_MS and the
                 // reconcile poller drives it; nothing more to do here.
-                tracing::warn!(execution_id, error = %e, "local drive: begin failed");
+                tracing::warn!(execution_id, error = %crate::scrub::error_for_log(e.as_ref()), "local drive: begin failed");
                 return fallback("fallback_begin_error".into());
             }
         };
         let args = body.get("args").cloned().unwrap_or(serde_json::Value::Null);
-        let playbook = args.get("playbook").cloned().unwrap_or(serde_json::Value::Null);
+        let playbook = args
+            .get("playbook")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
         let expected_head = args.get("expected_head").and_then(|v| v.as_i64());
 
         // 2. the drive input, with the system pool's own builder, on this
@@ -3116,7 +3138,7 @@ impl CommandExecutor {
                 return fallback("abort_plugin".into());
             }
             Err(e) => {
-                tracing::warn!(execution_id, error = %e, "local drive: wasm failed");
+                tracing::warn!(execution_id, error = %crate::scrub::error_for_log(&e), "local drive: wasm failed");
                 self.local_drive_abort(&client, execution_id, trigger, "wasm")
                     .await;
                 return fallback("abort_wasm".into());
@@ -3144,7 +3166,9 @@ impl CommandExecutor {
             .await;
         observe_local_drive("apply", t.elapsed().as_secs_f64());
         let body = match applied {
-            Ok((200, body)) if body.get("status").and_then(|v| v.as_str()) == Some("applied") => body,
+            Ok((200, body)) if body.get("status").and_then(|v| v.as_str()) == Some("applied") => {
+                body
+            }
             Ok((_, body)) => {
                 let reason = body
                     .get("reason")
@@ -3158,7 +3182,7 @@ impl CommandExecutor {
                 // The in-flight guard stays held until it expires; the reconcile
                 // poller re-drives (the same recovery as a system worker that
                 // died mid-drive).
-                tracing::warn!(execution_id, error = %e, "local drive: apply failed");
+                tracing::warn!(execution_id, error = %crate::scrub::error_for_log(e.as_ref()), "local drive: apply failed");
                 self.local_drive_index.lock().await.evict(execution_id);
                 return fallback("fallback_apply_error".into());
             }
@@ -3177,7 +3201,7 @@ impl CommandExecutor {
                 Err(e) => {
                     // Claimed for us but unreadable: say so loudly; the orphan
                     // sweep recovers the command exactly as for a dead worker.
-                    tracing::error!(execution_id, error = %e, "local drive: handed-off command did not decode");
+                    tracing::error!(execution_id, error = %crate::scrub::error_for_log(&e), "local drive: handed-off command did not decode");
                     record_local_drive("handoff_decode_error");
                 }
             }
@@ -3217,7 +3241,10 @@ impl CommandExecutor {
                 .unwrap_or("")
                 .to_string(),
             server_url: client.server_url().to_string(),
-            execution_pool: next.get("pool").and_then(|v| v.as_str()).map(str::to_string),
+            execution_pool: next
+                .get("pool")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
         };
         let t = std::time::Instant::now();
         let claimed =
@@ -3253,7 +3280,7 @@ impl CommandExecutor {
             )
             .await
         {
-            tracing::warn!(execution_id, error = %e, reason, "local drive: abort failed; the in-flight guard expires and the reconcile poller re-drives");
+            tracing::warn!(execution_id, error = %crate::scrub::error_for_log(e.as_ref()), reason, "local drive: abort failed; the in-flight guard expires and the reconcile poller re-drives");
         }
     }
 }
@@ -4131,7 +4158,12 @@ pub(crate) fn lifecycle_fusion_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("NOETL_WORKER_FUSE_LIFECYCLE")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
             .unwrap_or(false)
     })
 }
@@ -4146,7 +4178,9 @@ const FUSIBLE_TOOL_KINDS: &[&str] = &[
 /// control-flow verb (`do: jump | break | retry`, noetl/ai-meta#125).
 fn has_control_flow_verb(v: &serde_json::Value) -> bool {
     match v {
-        serde_json::Value::Object(m) => m.iter().any(|(k, v)| k == "do" || has_control_flow_verb(v)),
+        serde_json::Value::Object(m) => {
+            m.iter().any(|(k, v)| k == "do" || has_control_flow_verb(v))
+        }
         serde_json::Value::Array(a) => a.iter().any(has_control_flow_verb),
         _ => false,
     }
@@ -4330,7 +4364,7 @@ mod tests {
             .split_once("\n#[cfg(test)]")
             .map_or(full_src, |(b, _)| b);
         assert!(
-            src.contains(r#""error": format!("{error:#}")"#),
+            src.contains(r#""error": crate::scrub::error_chain_for_log(error.as_ref())"#),
             "the pre-dispatch call.error payload must render the full chain, or the \
              serde detail naming the bad key is discarded again"
         );
@@ -4338,9 +4372,10 @@ mod tests {
         // pre-dispatch path emits a `call.error` AND a `command.failed`; fixing
         // one leaves the other dropping the cause, so a reader who happens to
         // look at the wrong event still learns nothing.
+        // `error_chain_for_log` keeps the cause and strips a request URL.
         assert_eq!(
-            src.matches(r#""error": format!("{error:#}")"#).count()
-                + src.matches(r#""error": format!("{e:#}")"#).count(),
+            src.matches(r#""error": crate::scrub::error_chain_for_log("#)
+                .count(),
             4,
             "all four error-emit payloads must render the full chain"
         );
@@ -5081,7 +5116,10 @@ mod tests {
             )
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("not available on this runtime"), "{err}");
+        assert!(
+            err.to_string().contains("not available on this runtime"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -7100,7 +7138,11 @@ mod tests {
     // ---- noetl/ai-meta#561 lifecycle fusion ----------------------------
 
     fn fuse_cmd(step: &str, input: serde_json::Value) -> Command {
-        Command { step: step.to_string(), input, ..predispatch_command() }
+        Command {
+            step: step.to_string(),
+            input,
+            ..predispatch_command()
+        }
     }
 
     #[test]
@@ -7108,36 +7150,112 @@ mod tests {
         use noetl_tools::result::ToolStatus::{Error, Success};
         let c = fuse_cmd("s", serde_json::json!({}));
         // one tool, plain or wrapped: fused
-        assert_eq!(fusion_eligibility(&c, &tc("python", serde_json::json!({"code": "x"})), false, Success, true), Ok(()));
-        assert_eq!(fusion_eligibility(&c, &task_seq(&["python"]), false, Success, true), Ok(()));
+        assert_eq!(
+            fusion_eligibility(
+                &c,
+                &tc("python", serde_json::json!({"code": "x"})),
+                false,
+                Success,
+                true
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            fusion_eligibility(&c, &task_seq(&["python"]), false, Success, true),
+            Ok(())
+        );
         // a step whose ordered tool list has several tools (here different
         // runtimes) is never fused, whatever the kinds
-        assert_eq!(fusion_eligibility(&c, &task_seq(&["python", "http"]), false, Success, true), Err("multi-tool step"));
-        assert_eq!(fusion_eligibility(&c, &task_seq(&["python", "duckdb", "postgres"]), false, Success, true), Err("multi-tool step"));
-        assert_eq!(fusion_eligibility(&c, &task_seq(&["python", "python"]), false, Success, true), Err("multi-tool step"));
+        assert_eq!(
+            fusion_eligibility(&c, &task_seq(&["python", "http"]), false, Success, true),
+            Err("multi-tool step")
+        );
+        assert_eq!(
+            fusion_eligibility(
+                &c,
+                &task_seq(&["python", "duckdb", "postgres"]),
+                false,
+                Success,
+                true
+            ),
+            Err("multi-tool step")
+        );
+        assert_eq!(
+            fusion_eligibility(&c, &task_seq(&["python", "python"]), false, Success, true),
+            Err("multi-tool step")
+        );
         // control-flow verbs (task_sequence jump/break/retry) anywhere: never
-        let jump = tc("task_sequence", serde_json::json!({"tool_config": [
-            {"t0": {"kind": "python", "spec": {"policy": {"rules": [{"else": {"then": {"do": "jump", "to": "t0"}}}]}}}}
-        ]}));
-        assert_eq!(fusion_eligibility(&c, &jump, false, Success, true), Err("control-flow verb"));
+        let jump = tc(
+            "task_sequence",
+            serde_json::json!({"tool_config": [
+                {"t0": {"kind": "python", "spec": {"policy": {"rules": [{"else": {"then": {"do": "jump", "to": "t0"}}}]}}}}
+            ]}),
+        );
+        assert_eq!(
+            fusion_eligibility(&c, &jump, false, Success, true),
+            Err("control-flow verb")
+        );
         // worker-side routing (cases: step.exit / set var / fail / goto): never
-        let cased = fuse_cmd("s", serde_json::json!({"cases": [{"when": "{{ true }}", "then": {"goto": "b"}}]}));
-        assert_eq!(fusion_eligibility(&cased, &task_seq(&["python"]), false, Success, true), Err("cases"));
+        let cased = fuse_cmd(
+            "s",
+            serde_json::json!({"cases": [{"when": "{{ true }}", "then": {"goto": "b"}}]}),
+        );
+        assert_eq!(
+            fusion_eligibility(&cased, &task_seq(&["python"]), false, Success, true),
+            Err("cases")
+        );
         // async / child / remote kinds: never
-        for k in ["playbook", "container", "agent", "mcp", "remote_agent", "subscription", "nats", "transfer"] {
-            assert_eq!(fusion_eligibility(&c, &task_seq(&[k]), false, Success, true), Err("tool kind not fusible"), "{k}");
+        for k in [
+            "playbook",
+            "container",
+            "agent",
+            "mcp",
+            "remote_agent",
+            "subscription",
+            "nats",
+            "transfer",
+        ] {
+            assert_eq!(
+                fusion_eligibility(&c, &task_seq(&[k]), false, Success, true),
+                Err("tool kind not fusible"),
+                "{k}"
+            );
         }
         // sink, drive meta-step, failures: never
-        assert_eq!(fusion_eligibility(&c, &task_seq(&["python"]), true, Success, true), Err("sink step"));
+        assert_eq!(
+            fusion_eligibility(&c, &task_seq(&["python"]), true, Success, true),
+            Err("sink step")
+        );
         let drive = fuse_cmd(ORCHESTRATE_STEP_NAME, serde_json::json!({}));
-        assert_eq!(fusion_eligibility(&drive, &tc("wasm", serde_json::json!({})), false, Success, true), Err("orchestrate drive"));
-        assert_eq!(fusion_eligibility(&c, &task_seq(&["python"]), false, Error, true), Err("not a completing success"));
-        assert!(fusion_eligibility(&c, &tc("task_sequence", serde_json::json!({})), false, Success, true).is_err());
+        assert_eq!(
+            fusion_eligibility(
+                &drive,
+                &tc("wasm", serde_json::json!({})),
+                false,
+                Success,
+                true
+            ),
+            Err("orchestrate drive")
+        );
+        assert_eq!(
+            fusion_eligibility(&c, &task_seq(&["python"]), false, Error, true),
+            Err("not a completing success")
+        );
+        assert!(fusion_eligibility(
+            &c,
+            &tc("task_sequence", serde_json::json!({})),
+            false,
+            Success,
+            true
+        )
+        .is_err());
     }
 
     /// Mock with `/api/events` and (optionally) `/api/events/seq`; records
     /// every event in arrival order plus which route carried it.
-    async fn start_seq_sink(with_seq: bool) -> (String, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
+    async fn start_seq_sink(
+        with_seq: bool,
+    ) -> (String, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
         let rec: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
         let (a, b) = (rec.clone(), rec.clone());
         let mut app = Router::new().route(
@@ -7186,17 +7304,32 @@ mod tests {
             let client = ControlPlaneClient::new(&base);
             let done = ex.build_event("call.done", "s", "COMPLETED", 7, 0,
                 serde_json::json!({"command_id": "c", "call_index": 0, "result": {"status": "success"}}), 101);
-            ex.emit_fused_completion(&client, done, "command.completed", "s", "success", 7, 0,
-                serde_json::json!({"command_id": "c", "status": "success"}), 102)
-                .await
-                .unwrap();
+            ex.emit_fused_completion(
+                &client,
+                done,
+                "command.completed",
+                "s",
+                "success",
+                7,
+                0,
+                serde_json::json!({"command_id": "c", "status": "success"}),
+                102,
+            )
+            .await
+            .unwrap();
             let v = rec.lock().unwrap().clone();
             v
         };
         let fused = run(true).await;
-        assert_eq!(fused.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["seq", "seq"]);
+        assert_eq!(
+            fused.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(),
+            ["seq", "seq"]
+        );
         let fallback = run(false).await; // 404 -> per event
-        assert_eq!(fallback.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["single", "single"]);
+        assert_eq!(
+            fallback.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(),
+            ["single", "single"]
+        );
         let f: Vec<_> = fused.iter().map(|(_, e)| strip(e)).collect();
         let g: Vec<_> = fallback.iter().map(|(_, e)| strip(e)).collect();
         assert_eq!(f, g, "fused and per-event bodies must be identical");
@@ -7212,13 +7345,35 @@ mod tests {
         let (base, rec) = start_seq_sink(true).await;
         let ex = test_executor(&base);
         let client = ControlPlaneClient::new(&base);
-        let done = ex.build_event("call.done", "s", "COMPLETED", 7, 0, serde_json::json!({}), 201);
-        ex.emit_fused_completion(&client, done, "command.failed", "s", "FAILED", 7, 0, serde_json::json!({}), 202)
-            .await
-            .unwrap();
+        let done = ex.build_event(
+            "call.done",
+            "s",
+            "COMPLETED",
+            7,
+            0,
+            serde_json::json!({}),
+            201,
+        );
+        ex.emit_fused_completion(
+            &client,
+            done,
+            "command.failed",
+            "s",
+            "FAILED",
+            7,
+            0,
+            serde_json::json!({}),
+            202,
+        )
+        .await
+        .unwrap();
         let v = rec.lock().unwrap();
-        assert_eq!(v.iter().map(|(r, e)| (r.as_str(), e["event_type"].as_str().unwrap())).collect::<Vec<_>>(),
-            [("single", "call.done"), ("single", "command.failed")]);
+        assert_eq!(
+            v.iter()
+                .map(|(r, e)| (r.as_str(), e["event_type"].as_str().unwrap()))
+                .collect::<Vec<_>>(),
+            [("single", "call.done"), ("single", "command.failed")]
+        );
     }
 }
 

@@ -143,7 +143,7 @@ pub async fn spawn_with_index(
 
     let handle = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
-            tracing::error!(error = %e, "Metrics HTTP server stopped");
+            tracing::error!(error = %crate::scrub::error_for_log(&e), "Metrics HTTP server stopped");
         }
     });
 

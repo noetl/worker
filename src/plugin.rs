@@ -167,7 +167,7 @@ fn spawn_epoch_ticker(engine: &Engine) {
         });
     if let Err(e) = spawned {
         // Without the ticker the deadline never fires; fuel still bounds CPU.
-        tracing::error!(error = %e, "could not start the WASM epoch ticker; wall-clock limit inactive");
+        tracing::error!(error = %crate::scrub::error_for_log(&e), "could not start the WASM epoch ticker; wall-clock limit inactive");
     }
 }
 
@@ -580,7 +580,7 @@ impl WasmPluginHost {
             }
         };
         crate::metrics::record_plugin_limit_trip(limit);
-        tracing::warn!(plugin = %key.path, version = key.version, limit, error = %e, "WASM plug-in stopped by a host guardrail");
+        tracing::warn!(plugin = %key.path, version = key.version, limit, error = %crate::scrub::error_for_log(&e), "WASM plug-in stopped by a host guardrail");
         e
     }
 
@@ -936,7 +936,7 @@ impl HttpPluginSource {
                 // builder has none of. Logged rather than swallowed, because the
                 // fallback is the unbounded client this exists to avoid.
                 tracing::error!(
-                    error = %e,
+                    error = %crate::scrub::error_for_log(&e),
                     "plugin source: timed HTTP client could not be built; \
                      falling back to an UNBOUNDED client"
                 );
@@ -970,16 +970,23 @@ impl PluginSource for HttpPluginSource {
             key.version,
             key.digest,
         );
-        let resp =
-            self.client.get(&url).send().await.map_err(|e| {
-                PluginError::Source(format!("GET {}@{}: {e}", key.path, key.version))
-            })?;
+        let resp = self.client.get(&url).send().await.map_err(|e| {
+            PluginError::Source(format!(
+                "GET {}@{}: {}",
+                key.path,
+                key.version,
+                crate::scrub::error_for_log(&e)
+            ))
+        })?;
         let status = resp.status();
         if status.is_success() {
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| PluginError::Source(format!("read body for {}: {e}", key.path)))?;
+            let bytes = resp.bytes().await.map_err(|e| {
+                PluginError::Source(format!(
+                    "read body for {}: {}",
+                    key.path,
+                    crate::scrub::error_for_log(&e)
+                ))
+            })?;
             Ok(bytes.to_vec())
         } else if status == reqwest::StatusCode::NOT_FOUND {
             Err(PluginError::NotLoaded(format!(
@@ -1008,12 +1015,12 @@ impl PluginSource for HttpPluginSource {
             path,
             version,
         );
-        let resp = self
-            .client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| PluginError::Source(format!("GET {path}@{version}: {e}")))?;
+        let resp = self.client.get(&url).send().await.map_err(|e| {
+            PluginError::Source(format!(
+                "GET {path}@{version}: {}",
+                crate::scrub::error_for_log(&e)
+            ))
+        })?;
         let status = resp.status();
         if status == reqwest::StatusCode::NOT_FOUND {
             return Err(PluginError::NotLoaded(format!(
@@ -1034,7 +1041,12 @@ impl PluginSource for HttpPluginSource {
         let bytes = resp
             .bytes()
             .await
-            .map_err(|e| PluginError::Source(format!("read body for {path}: {e}")))?
+            .map_err(|e| {
+                PluginError::Source(format!(
+                    "read body for {path}: {}",
+                    crate::scrub::error_for_log(&e)
+                ))
+            })?
             .to_vec();
         Ok((digest, bytes))
     }
@@ -1130,7 +1142,12 @@ pub fn flush_unlocked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("NOETL_WASM_FLUSH_UNLOCKED")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
             .unwrap_or(false)
     })
 }
@@ -1850,9 +1867,15 @@ mod tests {
         let k1 = d.resolve_key("system/reference", 1, ttl).await.unwrap();
         let k2 = d.resolve_key("system/reference", 1, ttl).await.unwrap();
         assert_eq!(k1.digest, "sha-a");
-        assert_eq!(k2.digest, "sha-a", "within the TTL the source is not asked again");
+        assert_eq!(
+            k2.digest, "sha-a",
+            "within the TTL the source is not asked again"
+        );
         // TTL 0 = today's behaviour: resolves, and sees the republished digest.
-        let k3 = d.resolve_key("system/reference", 1, std::time::Duration::ZERO).await.unwrap();
+        let k3 = d
+            .resolve_key("system/reference", 1, std::time::Duration::ZERO)
+            .await
+            .unwrap();
         assert_eq!(k3.digest, "sha-b");
         // An expired entry re-resolves.
         let short = std::time::Duration::from_millis(1);

@@ -705,7 +705,7 @@ fn maybe_seal_at(
             Some(sealed)
         }
         Err(e) => {
-            tracing::warn!(tier = tier.as_str(), error = %e, "EHDB tier seal failed; continuing unsealed");
+            tracing::warn!(tier = tier.as_str(), error = %crate::scrub::error_for_log(&e), "EHDB tier seal failed; continuing unsealed");
             None
         }
     }
@@ -1331,11 +1331,11 @@ fn spawn_index_build(segment: PathBuf, tier: StoreTier) {
                 "EHDB tier segment indexed"
             ),
             Ok(Err(e)) => tracing::warn!(
-                tier = tier.as_str(), segment = %segment.display(), error = %e,
+                tier = tier.as_str(), segment = %segment.display(), error = %crate::scrub::scrub_urls_in_text(&e),
                 "EHDB tier segment index build failed; reads will open this segment"
             ),
             Err(e) => tracing::warn!(
-                tier = tier.as_str(), segment = %segment.display(), error = %e,
+                tier = tier.as_str(), segment = %segment.display(), error = %crate::scrub::error_for_log(&e),
                 "EHDB tier segment index task failed; reads will open this segment"
             ),
         }
@@ -1509,7 +1509,7 @@ pub fn build_segment_index(segment: &std::path::Path) -> Result<usize, String> {
     // correct. It must never fail the `.idx` that rules segments out.
     if let Err(e) = write_offset_index(segment, offset, &ids) {
         tracing::warn!(
-            segment = %segment.display(), error = %e,
+            segment = %segment.display(), error = %crate::scrub::scrub_urls_in_text(&e),
             "EHDB tier segment offset index not written; reads will replay this segment"
         );
     }
@@ -2245,11 +2245,14 @@ impl GcsArchiver {
             .timeout(std::time::Duration::from_secs(10))
             .send()
             .await
-            .map_err(|e| format!("metadata token: {e}"))?;
+            .map_err(|e| format!("metadata token: {}", crate::scrub::error_for_log(&e)))?;
         if !r.status().is_success() {
             return Err(format!("metadata token: HTTP {}", r.status()));
         }
-        let v: serde_json::Value = r.json().await.map_err(|e| format!("metadata token: {e}"))?;
+        let v: serde_json::Value = r
+            .json()
+            .await
+            .map_err(|e| format!("metadata token: {}", crate::scrub::error_for_log(&e)))?;
         v.get("access_token")
             .and_then(|t| t.as_str())
             .map(|t| Some(t.to_string()))
@@ -2284,14 +2287,14 @@ impl SegmentArchiver for GcsArchiver {
         let r = req
             .send()
             .await
-            .map_err(|e| format!("upload {object}: {e}"))?;
+            .map_err(|e| format!("upload {object}: {}", crate::scrub::error_for_log(&e)))?;
         if !r.status().is_success() {
             return Err(format!("upload {object}: HTTP {}", r.status()));
         }
         let v: serde_json::Value = r
             .json()
             .await
-            .map_err(|e| format!("upload {object}: {e}"))?;
+            .map_err(|e| format!("upload {object}: {}", crate::scrub::error_for_log(&e)))?;
         // GCS reports `size` as a decimal string (uint64); accept a number too.
         match v.get("size") {
             Some(serde_json::Value::String(s)) => s.parse::<u64>().ok(),
@@ -2514,7 +2517,7 @@ pub fn spawn_retention_pass(cfg: &TierStoreConfig) {
                 // Asked for an archive and could not have one: deleting now would
                 // lose data the operator meant to keep. Fall back to the dry run.
                 tracing::error!(
-                    error = %e,
+                    error = %crate::scrub::scrub_urls_in_text(&e),
                     "EHDB tier retention: archive target invalid; refusing to delete, \
                      running the DRY RUN instead"
                 );
@@ -2789,7 +2792,7 @@ fn unlink_revalidated_locked(
         }
         let bytes = std::fs::metadata(&seg).map(|m| m.len()).unwrap_or(0);
         if let Err(e) = std::fs::remove_file(&seg) {
-            tracing::error!(tier = tier.as_str(), segment = %seg.display(), error = %e,
+            tracing::error!(tier = tier.as_str(), segment = %seg.display(), error = %crate::scrub::error_for_log(&e),
                 "EHDB tier retention: unlink failed; pass stopped");
             record_tier_prune(tier, "failed", 0);
             report.stopped = Some(format!("unlink {}: {e}", seg.display()));
@@ -2803,7 +2806,7 @@ fn unlink_revalidated_locked(
         for side in [segment_index_path(&seg), segment_offset_index_path(&seg)] {
             if let Err(e) = std::fs::remove_file(&side) {
                 if e.kind() != std::io::ErrorKind::NotFound {
-                    tracing::warn!(file = %side.display(), error = %e,
+                    tracing::warn!(file = %side.display(), error = %crate::scrub::error_for_log(&e),
                         "EHDB tier retention: sidecar not removed");
                 }
             }

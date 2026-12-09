@@ -494,7 +494,8 @@ impl ControlPlaneClient {
                 ("execution_id", &execution_id.to_string()),
             ])
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -510,7 +511,8 @@ impl ControlPlaneClient {
                 body: format!("(worker_id='{worker_id}') {body}"),
             }));
         }
-        let envelope: crate::client::SealedEnvelope = response.json().await?;
+        let envelope: crate::client::SealedEnvelope =
+            response.json().await.map_err(reqwest::Error::without_url)?;
         let mut plaintext = crate::client::sealed_open(&self.sealing_sk, &envelope)?;
         let credential: Credential = serde_json::from_slice(&plaintext).map_err(|e| {
             plaintext.zeroize();
@@ -535,11 +537,13 @@ impl ControlPlaneClient {
             ))
             .json(&serde_json::json!({ "worker_id": worker_id }))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         match response.status() {
             StatusCode::OK | StatusCode::CREATED => {
-                let command: Command = response.json().await?;
+                let command: Command =
+                    response.json().await.map_err(reqwest::Error::without_url)?;
                 Ok(ClaimResult::Claimed(command))
             }
             StatusCode::CONFLICT => Ok(ClaimResult::AlreadyClaimed),
@@ -586,7 +590,8 @@ impl ControlPlaneClient {
             ))
             .json(body)
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let status = response.status().as_u16();
         let value = response
             .json::<serde_json::Value>()
@@ -600,14 +605,15 @@ impl ControlPlaneClient {
             .client
             .get(format!("{}/api/commands/{}", self.server_url, event_id))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if !response.status().is_success() {
             let body = response.text().await.unwrap_or_default();
             anyhow::bail!("Failed to fetch command: {}", body);
         }
 
-        let command: Command = response.json().await?;
+        let command: Command = response.json().await.map_err(reqwest::Error::without_url)?;
         Ok(command)
     }
 
@@ -629,7 +635,7 @@ impl ControlPlaneClient {
         if crate::local_drive::header_for(event.event_id) {
             request = request.header(crate::local_drive::HEADER, "1");
         }
-        let response = request.send().await?;
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
 
         if !response.status().is_success() {
             let status = response.status().as_u16();
@@ -667,7 +673,8 @@ impl ControlPlaneClient {
             None
         };
 
-        self.mirror_accepted_event(&event, authoritative_event_id).await;
+        self.mirror_accepted_event(&event, authoritative_event_id)
+            .await;
 
         Ok(())
     }
@@ -675,7 +682,11 @@ impl ControlPlaneClient {
     /// The EHDB live-append hook for an event the control plane accepted.
     /// Shared by [`Self::emit_event`] and [`Self::emit_event_seq`] so a fused
     /// emit mirrors each event exactly as a per-event emit would, in order.
-    async fn mirror_accepted_event(&self, event: &ExecutorEvent, authoritative_event_id: Option<i64>) {
+    async fn mirror_accepted_event(
+        &self,
+        event: &ExecutorEvent,
+        authoritative_event_id: Option<i64>,
+    ) {
         // EHDB event-log live-append hook (noetl/ehdb#234 runtime integration).
         // This is the authoritative event-emit chokepoint every worker path
         // funnels through, so hooking here mirrors ALL live events (emitter,
@@ -719,7 +730,6 @@ impl ControlPlaneClient {
                 }
             }
         }
-
     }
 
     /// One attempt at `POST /api/events/seq` (noetl/ai-meta#561): one tool's
@@ -736,7 +746,7 @@ impl ControlPlaneClient {
         if crate::local_drive::header_for(last.event_id) {
             request = request.header(crate::local_drive::HEADER, "1");
         }
-        let response = request.send().await?;
+        let response = request.send().await.map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
@@ -809,7 +819,7 @@ impl ControlPlaneClient {
                     step = %last.step,
                     attempt,
                     max_retries,
-                    error = %e,
+                    error = %crate::scrub::error_for_log(e.as_ref()),
                     "fused event emission failed, retrying"
                 );
                 tokio::time::sleep(delay).await;
@@ -888,7 +898,7 @@ impl ControlPlaneClient {
                 tracing::warn!(
                     execution_id,
                     action = action.path_segment(),
-                    error = %e,
+                    error = %crate::scrub::error_for_log(&e),
                     "sink-state post failed; the server GC gate will not see this execution"
                 );
             }
@@ -949,7 +959,7 @@ impl ControlPlaneClient {
                     attempt,
                     max_retries,
                     waited_ms = started.elapsed().as_millis() as u64,
-                    error = %e,
+                    error = %crate::scrub::error_for_log(e.as_ref()),
                     "Event emission failed, retrying"
                 );
                 tokio::time::sleep(delay).await;
@@ -983,7 +993,8 @@ impl ControlPlaneClient {
                 self.server_url, execution_id, name
             ))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -994,7 +1005,8 @@ impl ControlPlaneClient {
             anyhow::bail!("Failed to get variable: {}", body);
         }
 
-        let value: serde_json::Value = response.json().await?;
+        let value: serde_json::Value =
+            response.json().await.map_err(reqwest::Error::without_url)?;
         Ok(Some(value))
     }
 
@@ -1010,7 +1022,8 @@ impl ControlPlaneClient {
             .get(format!("{}/api/result/resolve", self.server_url))
             .query(&[("ref", uri)])
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -1019,7 +1032,8 @@ impl ControlPlaneClient {
             let body = response.text().await.unwrap_or_default();
             anyhow::bail!("Failed to resolve result reference {uri}: {body}");
         }
-        let value: serde_json::Value = response.json().await?;
+        let value: serde_json::Value =
+            response.json().await.map_err(reqwest::Error::without_url)?;
         Ok(Some(value))
     }
 
@@ -1034,7 +1048,8 @@ impl ControlPlaneClient {
             .client
             .get(format!("{}/api/internal/objects/{}", self.server_url, key))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -1049,7 +1064,11 @@ impl ControlPlaneClient {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/octet-stream")
             .to_string();
-        let bytes = response.bytes().await?.to_vec();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(reqwest::Error::without_url)?
+            .to_vec();
         Ok(Some((bytes, content_type)))
     }
 
@@ -1061,7 +1080,8 @@ impl ControlPlaneClient {
             .client
             .get(format!("{}/api/internal/cells", self.server_url))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -1071,7 +1091,7 @@ impl ControlPlaneClient {
                 body
             );
         }
-        Ok(response.json().await?)
+        Ok(response.json().await.map_err(reqwest::Error::without_url)?)
     }
 
     /// Resolve a keychain credential alias to its full record.
@@ -1106,7 +1126,8 @@ impl ControlPlaneClient {
                 ("execution_id", &execution_id.to_string()),
             ])
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -1124,7 +1145,7 @@ impl ControlPlaneClient {
             }));
         }
 
-        let parsed: Credential = response.json().await?;
+        let parsed: Credential = response.json().await.map_err(reqwest::Error::without_url)?;
         Ok(Some(parsed))
     }
 
@@ -1142,7 +1163,8 @@ impl ControlPlaneClient {
                 name: value
             }))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if !response.status().is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -1216,7 +1238,8 @@ impl ControlPlaneClient {
             .put(format!("{}/api/result/{}", self.server_url, execution_id))
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if !response.status().is_success() {
             let status = response.status();
@@ -1224,7 +1247,8 @@ impl ControlPlaneClient {
             anyhow::bail!("put_result failed: HTTP {} {}", status.as_u16(), body);
         }
 
-        let parsed: ResultPutResponse = response.json().await?;
+        let parsed: ResultPutResponse =
+            response.json().await.map_err(reqwest::Error::without_url)?;
         Ok(parsed)
     }
 
@@ -1252,7 +1276,8 @@ impl ControlPlaneClient {
             .header(reqwest::header::CONTENT_TYPE, media_type)
             .body(bytes)
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
@@ -1324,7 +1349,8 @@ impl ControlPlaneClient {
                 },
             }))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         if !response.status().is_success() {
             let body = response.text().await.unwrap_or_default();
@@ -1352,7 +1378,8 @@ impl ControlPlaneClient {
                 "name": worker_id,
             }))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         let status = response.status();
         if status.is_success() {
@@ -1384,7 +1411,8 @@ impl ControlPlaneClient {
                 "component_type": "worker_pool",
             }))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
 
         // A refusal is an error, and it names the status: the body alone was empty, so
         // the old warning said nothing, and returning Ok let the caller log
@@ -1411,13 +1439,14 @@ impl ControlPlaneClient {
             .post(format!("{}/api/catalog/resource", self.server_url))
             .json(&serde_json::json!({ "path": path, "version": "latest" }))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
             anyhow::bail!("catalog resource '{path}' fetch failed ({status}): {body}");
         }
-        let v: serde_json::Value = response.json().await?;
+        let v: serde_json::Value = response.json().await.map_err(reqwest::Error::without_url)?;
         v.get("content")
             .and_then(|c| c.as_str())
             .map(str::to_string)
@@ -1435,7 +1464,8 @@ impl ControlPlaneClient {
             .post(format!("{}/api/catalog/resource", self.server_url))
             .json(&serde_json::json!({ "path": path, "version": "latest" }))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -1444,7 +1474,7 @@ impl ControlPlaneClient {
             let body = response.text().await.unwrap_or_default();
             anyhow::bail!("catalog resource '{path}' fetch failed ({status}): {body}");
         }
-        let v: serde_json::Value = response.json().await?;
+        let v: serde_json::Value = response.json().await.map_err(reqwest::Error::without_url)?;
         v.get("content")
             .and_then(|c| c.as_str())
             .map(|c| Some(c.to_string()))
@@ -1479,13 +1509,14 @@ impl ControlPlaneClient {
             .post(format!("{}/api/execute", self.server_url))
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
             anyhow::bail!("execute '{path}' failed ({status}): {text}");
         }
-        let v: serde_json::Value = response.json().await?;
+        let v: serde_json::Value = response.json().await.map_err(reqwest::Error::without_url)?;
         let eid = v
             .get("execution_id")
             .and_then(|e| {
@@ -1515,7 +1546,8 @@ impl ControlPlaneClient {
             .post(format!("{}/api/execute/batch", self.server_url))
             .json(&body)
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
@@ -1524,7 +1556,8 @@ impl ControlPlaneClient {
                 items.len()
             );
         }
-        let resp: BatchExecuteResponse = response.json().await?;
+        let resp: BatchExecuteResponse =
+            response.json().await.map_err(reqwest::Error::without_url)?;
         Ok(resp.results)
     }
 
@@ -1536,13 +1569,14 @@ impl ControlPlaneClient {
             .post(format!("{}/api/subscriptions/register", self.server_url))
             .json(&serde_json::json!({ "path": path }))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
             anyhow::bail!("subscription register '{path}' failed ({status}): {body}");
         }
-        Ok(response.json().await?)
+        Ok(response.json().await.map_err(reqwest::Error::without_url)?)
     }
 
     /// Apply a lifecycle transition (`activate` / `pause` / `resume` /
@@ -1559,13 +1593,14 @@ impl ControlPlaneClient {
                 self.server_url, subscription_id, action
             ))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
             anyhow::bail!("subscription {subscription_id} {action} failed ({status}): {body}");
         }
-        Ok(response.json().await?)
+        Ok(response.json().await.map_err(reqwest::Error::without_url)?)
     }
 
     /// Read a subscription's current lifecycle state
@@ -1578,13 +1613,14 @@ impl ControlPlaneClient {
                 self.server_url, subscription_id
             ))
             .send()
-            .await?;
+            .await
+            .map_err(reqwest::Error::without_url)?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
             anyhow::bail!("subscription {subscription_id} get failed ({status}): {body}");
         }
-        Ok(response.json().await?)
+        Ok(response.json().await.map_err(reqwest::Error::without_url)?)
     }
 }
 

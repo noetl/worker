@@ -437,7 +437,7 @@ impl Worker {
         if let Err(e) = self.register().await {
             crate::metrics::record_worker_registration(false);
             tracing::error!(
-                error = %e,
+                error = %crate::scrub::error_for_log(e.as_ref()),
                 worker_id = %self.config.worker_id,
                 pool_name = %self.config.pool_name,
                 "worker registration failed; CONTINUING in a degraded state — the \
@@ -649,7 +649,7 @@ impl Worker {
         if let Err(e) = self.deregister().await {
             tracing::warn!(
                 worker_id = %self.config.worker_id,
-                error = %e,
+                error = %crate::scrub::error_for_log(e.as_ref()),
                 "worker deregistration failed; its registration will expire with the heartbeat"
             );
         }
@@ -893,7 +893,7 @@ impl Worker {
                                     execution_id,
                                     command_id = %command_id,
                                     step = %step,
-                                    error = %e,
+                                    error = %crate::scrub::error_for_log(e.as_ref()),
                                     "Command execution failed"
                                 );
                             }
@@ -908,16 +908,18 @@ impl Worker {
                                 // frees it. Saturated, today's path keeps the
                                 // pool's slots for tools (kind C=8: chaining on a
                                 // full pool starved queued executions).
-                                if !crate::local_drive::has_capacity(semaphore.available_permits()) {
+                                if !crate::local_drive::has_capacity(semaphore.available_permits())
+                                {
                                     crate::metrics::record_local_drive("skipped_no_spare_slot");
-                                    if let Err(e) =
-                                        executor.execute_with_server_url(&current, override_url).await
+                                    if let Err(e) = executor
+                                        .execute_with_server_url(&current, override_url)
+                                        .await
                                     {
                                         tracing::error!(
                                             execution_id = current.execution_id,
                                             command_id = %current.command_id,
                                             step = %current.step,
-                                            error = %e,
+                                            error = %crate::scrub::error_for_log(e.as_ref()),
                                             "Command execution failed"
                                         );
                                     }
@@ -932,7 +934,7 @@ impl Worker {
                                         execution_id = current.execution_id,
                                         command_id = %current.command_id,
                                         step = %current.step,
-                                        error = %e,
+                                        error = %crate::scrub::error_for_log(e.as_ref()),
                                         "Command execution failed"
                                     );
                                     break;
@@ -988,7 +990,7 @@ impl Worker {
                         execution_id = ack.notification.execution_id,
                         command_id = %ack.notification.command_id,
                         step = %ack.notification.step,
-                        error = %error,
+                        error = %crate::scrub::scrub_urls_in_text(&error),
                         "Transient claim failure, requesting redelivery"
                     );
 
@@ -1019,7 +1021,7 @@ impl Worker {
                         execution_id = ack.notification.execution_id,
                         command_id = %ack.notification.command_id,
                         step = %ack.notification.step,
-                        error = %error,
+                        error = %crate::scrub::scrub_urls_in_text(&error),
                         "Poison command parked to dead-letter: no row in noetl.command \
                          (noetl/ai-meta#249)"
                     );
@@ -1038,7 +1040,7 @@ impl Worker {
                         execution_id = ack.notification.execution_id,
                         command_id = %ack.notification.command_id,
                         step = %ack.notification.step,
-                        error = %error,
+                        error = %crate::scrub::scrub_urls_in_text(&error),
                         "Failed to claim command"
                     );
 
@@ -1093,7 +1095,7 @@ impl Worker {
                 crate::metrics::record_command_loop_reconnect(op);
                 tracing::warn!(
                     op,
-                    error = %err,
+                    error = %crate::scrub::scrub_urls_in_text(&err.to_string()),
                     "command-loop disconnect; the EHDB claim client will redial"
                 );
                 tokio::time::sleep(*backoff).await;
@@ -1104,7 +1106,7 @@ impl Worker {
                 // Don't churn the NATS connection; brief backoff and retry.
                 tracing::warn!(
                     op,
-                    error = %err,
+                    error = %crate::scrub::scrub_urls_in_text(&err.to_string()),
                     "command-loop transient error (non-disconnect); backing off then retrying"
                 );
                 tokio::time::sleep(crate::state_builder::REBUILD_BACKOFF_MIN).await;
@@ -1306,7 +1308,7 @@ pub(crate) async fn heartbeat_tick(
                     Err(e) => {
                         crate::metrics::record_worker_registration(false);
                         tracing::warn!(
-                            error = %e,
+                            error = %crate::scrub::error_for_log(e.as_ref()),
                             worker_id,
                             "re-registration after heartbeat 404 failed; will retry \
                              in {REREGISTER_EVERY_BEATS} beats"
@@ -1318,7 +1320,9 @@ pub(crate) async fn heartbeat_tick(
             }
         }
         Ok(HeartbeatOutcome::Rejected(_)) => {}
-        Err(e) => tracing::warn!(error = %e, "Heartbeat failed"),
+        Err(e) => {
+            tracing::warn!(error = %crate::scrub::error_for_log(e.as_ref()), "Heartbeat failed")
+        }
     }
 }
 

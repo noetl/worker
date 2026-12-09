@@ -199,7 +199,7 @@ pub async fn inject_keychain_namespace(
                 tracing::warn!(
                     execution_id,
                     alias = %alias,
-                    error = %e,
+                    error = %crate::scrub::error_for_log(e.as_ref()),
                     "keychain.namespace: fetch for a referenced `keychain.*` alias failed; \
                      leaving it undefined",
                 );

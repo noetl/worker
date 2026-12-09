@@ -127,7 +127,7 @@ impl FlightSqlConfig {
         let bind: SocketAddr = match bind_raw.parse() {
             Ok(addr) => addr,
             Err(err) => {
-                tracing::error!(bind = %bind_raw, error = %err, "invalid NOETL_EHDB_FLIGHT_SQL_BIND; endpoint not started");
+                tracing::error!(bind = %bind_raw, error = %crate::scrub::error_for_log(&err), "invalid NOETL_EHDB_FLIGHT_SQL_BIND; endpoint not started");
                 return None;
             }
         };
@@ -135,7 +135,7 @@ impl FlightSqlConfig {
         let contract = match contract_from_env(&env) {
             Ok(contract) => contract,
             Err(err) => {
-                tracing::warn!(error = %err, "EHDB contract unresolved; Flight SQL endpoint not started");
+                tracing::warn!(error = %crate::scrub::error_for_log(&err), "EHDB contract unresolved; Flight SQL endpoint not started");
                 return None;
             }
         };
@@ -231,7 +231,7 @@ pub fn spawn(
         // control-plane role even though from_env already checked it.
         if let Err(err) = assert_data_plane_access_allowed(config.contract.role, "flight_sql_serve")
         {
-            tracing::error!(error = %err, "Flight SQL endpoint denied by data-plane guard");
+            tracing::error!(error = %crate::scrub::error_for_log(&err), "Flight SQL endpoint denied by data-plane guard");
             return;
         }
 
@@ -280,7 +280,7 @@ pub fn spawn(
         // Runs until the JoinHandle is aborted on worker shutdown.
         let shutdown = std::future::pending::<()>();
         if let Err(err) = serve(service, config.bind, shutdown).await {
-            tracing::error!(error = %err, "Flight SQL endpoint terminated with error");
+            tracing::error!(error = %crate::scrub::error_for_log(&err), "Flight SQL endpoint terminated with error");
         }
     })
 }
@@ -312,7 +312,7 @@ async fn resolve_token(
             None
         }
         Err(err) => {
-            tracing::error!(alias = %alias, error = %err, "resolving Flight SQL token failed; endpoint not started");
+            tracing::error!(alias = %alias, error = %crate::scrub::error_for_log(err.as_ref()), "resolving Flight SQL token failed; endpoint not started");
             None
         }
     }
