@@ -497,7 +497,7 @@ pub async fn probe_at_startup() {
         TierProbe::Unreachable(err) => {
             super::metrics::record_tier_client("probe", "unreachable", false, true, 0.0);
             tracing::warn!(
-                %addr, error = %err, attempts = attempt,
+                %addr, error = %crate::scrub::scrub_urls_in_text(&err), attempts = attempt,
                 "EHDB tier service is not reachable after the bounded startup probe; \
                  the append path will re-probe and promote on the first success"
             );

@@ -187,7 +187,7 @@ impl MaterializerConfig {
 pub fn spawn(config: MaterializerConfig) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(e) = run_loop(config).await {
-            tracing::error!(error = %e, "materializer loop exited with error");
+            tracing::error!(error = %crate::scrub::error_for_log(e.as_ref()), "materializer loop exited with error");
         }
     })
 }
@@ -380,7 +380,7 @@ async fn run_loop_ehdb(config: MaterializerConfig) -> Result<()> {
                 // DO NOT ack — the batch redelivers after ack_wait. No row lost.
                 tracing::warn!(
                     drained,
-                    error = %e,
+                    error = %crate::scrub::error_for_log(e.as_ref()),
                     "materializer project failed; batch NOT acked, will redeliver"
                 );
                 tokio::time::sleep(config.error_backoff).await;
@@ -425,7 +425,7 @@ async fn run_loop_nats(config: MaterializerConfig) -> Result<()> {
             Ok(o) => o,
             Err(e) => {
                 crate::metrics::record_materializer_drain_failed();
-                tracing::warn!(error = %e, "materializer drain failed; backing off");
+                tracing::warn!(error = %crate::scrub::error_for_log(&e), "materializer drain failed; backing off");
                 tokio::time::sleep(config.error_backoff).await;
                 continue;
             }
@@ -543,7 +543,7 @@ async fn run_loop_nats(config: MaterializerConfig) -> Result<()> {
                 // the consumer's ack-wait. No event is lost.
                 tracing::warn!(
                     drained,
-                    error = %e,
+                    error = %crate::scrub::error_for_log(e.as_ref()),
                     "materializer project failed; batch NOT acked, will redeliver"
                 );
                 tokio::time::sleep(config.error_backoff).await;
@@ -784,7 +784,7 @@ async fn park_dead_lettered(
         Err(e) => {
             crate::metrics::record_materializer_dead_letter_unconfirmed();
             tracing::error!(
-                error = %e,
+                error = %crate::scrub::error_for_log(&e),
                 count = poison.len(),
                 "dead-letter POST failed — NOT acking.  The drain stays blocked, which is \
                  correct: an un-ackable event must never be dropped without a landing spot."
@@ -854,13 +854,18 @@ async fn project(
         .json(&serde_json::json!({ "events": events }))
         .send()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("events/project request failed")?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
         return Err(anyhow!("events/project HTTP {}: {}", status.as_u16(), body));
     }
-    let parsed: serde_json::Value = resp.json().await.context("events/project decode")?;
+    let parsed: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("events/project decode")?;
     let projected = parsed
         .get("projected")
         .and_then(|v| v.as_i64())
@@ -887,7 +892,9 @@ async fn dispose(
         Ok(report) => {
             tracing::warn!(reason, errors = ?report.errors, "materializer dispose partial")
         }
-        Err(e) => tracing::warn!(reason, error = %e, "materializer dispose failed"),
+        Err(e) => {
+            tracing::warn!(reason, error = %crate::scrub::error_for_log(&e), "materializer dispose failed")
+        }
     }
 }
 
@@ -915,14 +922,23 @@ pub(crate) fn parse_nats_credentials(nats_url: &str) -> (String, Option<String>,
                 .unwrap_or_else(|_| pass.to_string());
             (strip_userinfo(nats_url), Some(user), Some(pass))
         }
-        _ => (nats_url.to_string(), None, None),
+        // Password-only userinfo (`nats://:secret@host`) has an empty username,
+        // so the branch above does not take it. Still drop the userinfo before
+        // the string is handed to async-nats: its handshake-timeout log prints
+        // the dial URL at DEBUG, and CONNECT does not read URL userinfo.
+        _ => (strip_userinfo(nats_url), None, None),
     }
 }
 
-/// Drop the `user:pass@` portion of a NATS URL.
+/// Drop the `user:pass@` portion of a NATS URL, including a password with an
+/// empty username (`nats://:secret@host`).
+///
+/// Connect semantics are otherwise unchanged: a value that does not parse is
+/// returned as given (callers still fail the dial on it), and a URL with no
+/// userinfo is returned as given.
 pub(crate) fn strip_userinfo(nats_url: &str) -> String {
     match url::Url::parse(nats_url) {
-        Ok(mut u) if !u.username().is_empty() => {
+        Ok(mut u) if !u.username().is_empty() || u.password().is_some() => {
             let _ = u.set_username("");
             let _ = u.set_password(None);
             u.to_string()
@@ -1376,6 +1392,11 @@ or update on table \"event_2026_q3\" violates foreign key constraint \"event_cat
             "nats://host:4222"
         );
         assert_eq!(strip_userinfo("nats://host:4222"), "nats://host:4222");
+        // Empty username, password only. The url crate reports username ""
+        // and password Some; dropping only a non-empty username left the secret.
+        let bare = strip_userinfo("nats://:secret@host:4222");
+        assert_eq!(bare, "nats://host:4222");
+        assert!(!bare.contains("secret"));
     }
 
     #[test]
@@ -1387,6 +1408,17 @@ or update on table \"event_2026_q3\" violates foreign key constraint \"event_cat
         assert_eq!(clean, "nats://h:4222");
         assert_eq!(u.as_deref(), Some("alice"));
         assert_eq!(p.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn password_only_userinfo_is_stripped_from_the_dial_url() {
+        std::env::remove_var("NATS_USER");
+        std::env::remove_var("NATS_PASSWORD");
+        let (clean, user, pass) = parse_nats_credentials("nats://:secret@h:4222");
+        assert_eq!(clean, "nats://h:4222");
+        assert!(user.is_none());
+        assert!(pass.is_none());
+        assert!(!clean.contains("secret"));
     }
 
     #[test]

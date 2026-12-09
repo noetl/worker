@@ -305,13 +305,13 @@ where
                     // warn because a writer that keeps trying to seal while
                     // fenced is worth seeing.
                     tracing::warn!(
-                        %label, shard, error = %e,
+                        %label, shard, error = %crate::scrub::error_for_log(&e),
                         "age-seal sweep refused by the epoch fence — this writer is superseded"
                     );
                     continue;
                 }
                 Err(e) => {
-                    tracing::warn!(%label, shard, error = %e, "age-seal sweep task failed");
+                    tracing::warn!(%label, shard, error = %crate::scrub::error_for_log(&e), "age-seal sweep task failed");
                     continue;
                 }
             };
@@ -321,7 +321,7 @@ where
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    tracing::warn!(%label, shard, error = %e, "age-seal sweep failed")
+                    tracing::warn!(%label, shard, error = %crate::scrub::error_for_log(&e), "age-seal sweep failed")
                 }
             }
         }
@@ -748,7 +748,7 @@ pub(crate) fn build_engine_fence(
             // is a fleet-wide dispatch outage in exchange for an observability
             // feature. Degrade to off, loudly.
             tracing::error!(
-                %label, shard, error = %e,
+                %label, shard, error = %crate::scrub::error_for_log(&e),
                 "NOETL_EHDB_FENCING is set but the fence ledger could not be opened — \
                  continuing UNFENCED. Durable mutations are not checked."
             );

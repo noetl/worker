@@ -415,7 +415,7 @@ impl SpoolRuntime {
                 return Routing::Dropped;
             }
             Err(e) => {
-                tracing::error!(subscription_id = self.subscription_id, error = %e, "spool admit failed");
+                tracing::error!(subscription_id = self.subscription_id, error = %crate::scrub::error_for_log(&e), "spool admit failed");
                 return Routing::Dropped;
             }
         }
@@ -444,7 +444,7 @@ impl SpoolRuntime {
                 tracing::error!(
                     subscription_id = self.subscription_id,
                     message_id = %msg.id,
-                    error = %e,
+                    error = %crate::scrub::error_for_log(&e),
                     "spool write failed — message NOT durable"
                 );
                 Routing::Dropped
@@ -725,7 +725,7 @@ impl SpoolRuntime {
             .as_ref()
             .and_then(|_| String::from_utf8(bytes.clone()).ok());
         if let Err(e) = store.put(&self.kv_key, bytes.into()).await {
-            tracing::debug!(error = %e, "circuit KV persist failed (non-fatal)");
+            tracing::debug!(error = %crate::scrub::error_for_log(&e), "circuit KV persist failed (non-fatal)");
             return;
         }
         // EHDB KV-tier live-put mirror (noetl/ehdb#234): mirror the platform
@@ -762,7 +762,7 @@ impl SpoolRuntime {
             meta: Some(serde_json::json!({ "emitter": "spool_runtime" })),
         };
         if let Err(e) = self.client.emit_event(event).await {
-            tracing::debug!(execution_id, event_type, error = %e, "spool event emit failed (non-fatal)");
+            tracing::debug!(execution_id, event_type, error = %crate::scrub::error_for_log(e.as_ref()), "spool event emit failed (non-fatal)");
         }
     }
 }
@@ -874,7 +874,7 @@ async fn open_circuit_kv(
             })
             .await
             .map_err(|e| {
-                tracing::warn!(subscription_id, error = %e, "circuit KV open/create failed; in-memory only");
+                tracing::warn!(subscription_id, error = %crate::scrub::error_for_log(&e), "circuit KV open/create failed; in-memory only");
             })
             .ok(),
     }

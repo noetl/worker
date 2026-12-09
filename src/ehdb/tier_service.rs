@@ -131,7 +131,7 @@ impl TierServiceConfig {
             Err(e) => {
                 tracing::warn!(
                     var = TIER_SERVICE_BIND_ENV,
-                    error = %e,
+                    error = %crate::scrub::error_for_log(&e),
                     "EHDB tier service bind address is unparseable; the tier face will NOT be started"
                 );
                 None
@@ -630,7 +630,7 @@ async fn serve_conn(mut stream: TcpStream) {
                     // From the caller's side this is indistinguishable from the
                     // service being down, so it must not read as healthy here.
                     record_conn("write_error", false, true);
-                    tracing::debug!(error = %e, "EHDB tier service: write failed; closing connection");
+                    tracing::debug!(error = %crate::scrub::error_for_log(&e), "EHDB tier service: write failed; closing connection");
                     return;
                 }
             }
@@ -639,7 +639,7 @@ async fn serve_conn(mut stream: TcpStream) {
                 // a protocol this writer does not speak, which is exactly the
                 // thing an operator needs to see during a rollout.
                 record_conn("protocol_error", false, false);
-                tracing::warn!(error = %e, "EHDB tier service: protocol error; closing connection");
+                tracing::warn!(error = %crate::scrub::error_for_log(&e), "EHDB tier service: protocol error; closing connection");
                 return;
             }
         }
@@ -880,7 +880,7 @@ pub async fn serve_tier_with(listener: TcpListener, limit: usize, shed_after: st
             Ok(v) => v,
             Err(e) => {
                 record_conn("accept_error", false, true);
-                tracing::warn!(error = %e, "EHDB tier service: accept failed");
+                tracing::warn!(error = %crate::scrub::error_for_log(&e), "EHDB tier service: accept failed");
                 tokio::task::yield_now().await;
                 continue;
             }

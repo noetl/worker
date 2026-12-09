@@ -221,7 +221,7 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(e) = run_loop(config, client).await {
-            tracing::error!(error = %e, "result materializer loop exited with error");
+            tracing::error!(error = %crate::scrub::error_for_log(e.as_ref()), "result materializer loop exited with error");
         }
     })
 }
@@ -289,7 +289,7 @@ async fn run_loop(config: ResultMaterializerConfig, client: ControlPlaneClient) 
         {
             Ok(o) => o,
             Err(e) => {
-                tracing::warn!(error = %e, "result materializer drain failed; backing off");
+                tracing::warn!(error = %crate::scrub::error_for_log(e.as_ref()), "result materializer drain failed; backing off");
                 tokio::time::sleep(config.error_backoff).await;
                 continue;
             }
@@ -435,7 +435,7 @@ async fn write_shadow(
         }
         Err(e) => {
             tally.errors += 1;
-            tracing::warn!(execution_id = eid, result_ref = legacy_ref, error = %e, "result materializer resolve failed (shadow)");
+            tracing::warn!(execution_id = eid, result_ref = legacy_ref, error = %crate::scrub::error_for_log(e.as_ref()), "result materializer resolve failed (shadow)");
             return;
         }
     };
@@ -458,7 +458,7 @@ async fn write_shadow(
         }
         Err(e) => {
             tally.errors += 1;
-            tracing::warn!(execution_id = eid, object_key = %key, error = %e, "result materializer object_put failed (shadow)");
+            tracing::warn!(execution_id = eid, object_key = %key, error = %crate::scrub::error_for_log(e.as_ref()), "result materializer object_put failed (shadow)");
         }
     }
 }
@@ -537,7 +537,7 @@ async fn rederive_one(
         }
         Err(e) => {
             tally.errors += 1;
-            tracing::warn!(execution_id = eid, result_ref = legacy_ref, error = %e, "DR: result source fetch failed");
+            tracing::warn!(execution_id = eid, result_ref = legacy_ref, error = %crate::scrub::error_for_log(e.as_ref()), "DR: result source fetch failed");
             crate::metrics::record_result_tier_dr(DrOutcome::Error.label());
             return;
         }
@@ -553,7 +553,7 @@ async fn rederive_one(
         Ok(opt) => opt,
         Err(e) => {
             tally.errors += 1;
-            tracing::warn!(execution_id = eid, object_key = %key, error = %e, "DR: durable object check failed");
+            tracing::warn!(execution_id = eid, object_key = %key, error = %crate::scrub::error_for_log(e.as_ref()), "DR: durable object check failed");
             crate::metrics::record_result_tier_dr(DrOutcome::Error.label());
             return;
         }
@@ -575,7 +575,7 @@ async fn rederive_one(
             }
             Err(e) => {
                 tally.errors += 1;
-                tracing::warn!(execution_id = eid, object_key = %key, error = %e, "DR: re-derive object_put failed");
+                tracing::warn!(execution_id = eid, object_key = %key, error = %crate::scrub::error_for_log(e.as_ref()), "DR: re-derive object_put failed");
                 DrOutcome::Error
             }
         }

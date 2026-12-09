@@ -396,7 +396,7 @@ impl SubscriptionRuntime {
     {
         // Expose the subscription counters at /metrics (observability.md P2).
         if let Err(e) = crate::metrics_server::spawn(&self.metrics_bind).await {
-            tracing::warn!(bind = %self.metrics_bind, error = %e, "metrics server bind failed (continuing)");
+            tracing::warn!(bind = %self.metrics_bind, error = %crate::scrub::error_for_log(e.as_ref()), "metrics server bind failed (continuing)");
         }
 
         // 1. Load + parse the subscription spec.
@@ -475,7 +475,7 @@ impl SubscriptionRuntime {
             if let Err(e) = s.recover_on_startup(&spec.payload_from).await {
                 tracing::warn!(
                     subscription_id,
-                    error = %e,
+                    error = %crate::scrub::error_for_log(e.as_ref()),
                     "spool startup recovery drain failed (will retry in loop)"
                 );
             }
@@ -499,14 +499,14 @@ impl SubscriptionRuntime {
             .subscription_lifecycle(subscription_id, "drain")
             .await
         {
-            tracing::warn!(subscription_id, error = %e, "drain transition failed on shutdown");
+            tracing::warn!(subscription_id, error = %crate::scrub::error_for_log(e.as_ref()), "drain transition failed on shutdown");
         }
         if let Err(e) = self
             .client
             .subscription_lifecycle(subscription_id, "deactivate")
             .await
         {
-            tracing::warn!(subscription_id, error = %e, "deactivate transition failed on shutdown");
+            tracing::warn!(subscription_id, error = %crate::scrub::error_for_log(e.as_ref()), "deactivate transition failed on shutdown");
         }
         tracing::info!(subscription_id, path = %self.subscription_path, "Subscription runtime stopped");
 
@@ -575,7 +575,7 @@ impl SubscriptionRuntime {
                         }
                     },
                     Err(e) => {
-                        tracing::warn!(subscription_id, error = %e, "lifecycle state check failed");
+                        tracing::warn!(subscription_id, error = %crate::scrub::error_for_log(e.as_ref()), "lifecycle state check failed");
                     }
                 }
             }
@@ -597,7 +597,7 @@ impl SubscriptionRuntime {
                 let recovered = s.maybe_probe().await;
                 if !recovered.is_empty() && s.drain_before_live() {
                     if let Err(e) = s.drain(&spec.payload_from).await {
-                        tracing::warn!(subscription_id, error = %e, "spool drain failed (will retry)");
+                        tracing::warn!(subscription_id, error = %crate::scrub::error_for_log(e.as_ref()), "spool drain failed (will retry)");
                     }
                 }
             }
@@ -673,7 +673,7 @@ impl SubscriptionRuntime {
             let outcome = match outcome {
                 Ok(o) => o,
                 Err(e) => {
-                    tracing::warn!(subscription_id, source = source_name, error = %e, "source poll failed");
+                    tracing::warn!(subscription_id, source = source_name, error = %crate::scrub::error_for_log(&e), "source poll failed");
                     tokio::time::sleep(Duration::from_millis(POLL_IDLE_MS)).await;
                     continue;
                 }
@@ -753,7 +753,7 @@ impl SubscriptionRuntime {
                                 subscription_id,
                                 source = source_name,
                                 message_id = %msg.id,
-                                error = %e,
+                                error = %crate::scrub::error_for_log(e.as_ref()),
                                 "message dispatch failed"
                             );
                         }
@@ -890,7 +890,7 @@ impl SubscriptionRuntime {
                     subscription_id,
                     source = source_name,
                     batch_size = chunk.len(),
-                    error = %e,
+                    error = %crate::scrub::error_for_log(e.as_ref()),
                     "batch dispatch failed (whole chunk)"
                 );
                 for (idx, plan) in chunk {
@@ -1014,7 +1014,7 @@ impl SubscriptionRuntime {
             meta: Some(serde_json::json!({ "emitter": "subscription_runtime" })),
         };
         if let Err(e) = self.client.emit_event(event).await {
-            tracing::debug!(subscription_id, error = %e, "rate_limited audit emit failed (non-fatal)");
+            tracing::debug!(subscription_id, error = %crate::scrub::error_for_log(e.as_ref()), "rate_limited audit emit failed (non-fatal)");
         }
     }
 
@@ -1048,7 +1048,7 @@ impl SubscriptionRuntime {
             meta: Some(serde_json::json!({ "emitter": "subscription_runtime" })),
         };
         if let Err(e) = self.client.emit_event(event).await {
-            tracing::debug!(execution_id, error = %e, "directives_applied audit emit failed (non-fatal)");
+            tracing::debug!(execution_id, error = %crate::scrub::error_for_log(e.as_ref()), "directives_applied audit emit failed (non-fatal)");
         }
     }
 }

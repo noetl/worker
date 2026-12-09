@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
         );
         let runtime = SubscriptionRuntime::new(&config)?;
         if let Err(e) = runtime.run(shutdown).await {
-            tracing::error!(error = %e, "Subscription runtime error");
+            tracing::error!(error = %noetl_worker::scrub::error_for_log(e.as_ref()), "Subscription runtime error");
             return Err(e);
         }
         tracing::info!("Subscription runtime stopped");
@@ -105,7 +105,7 @@ async fn main() -> Result<()> {
     tokio::select! {
         result = &mut run => {
             if let Err(e) = result {
-                tracing::error!(error = %e, "Worker error");
+                tracing::error!(error = %noetl_worker::scrub::error_for_log(e.as_ref()), "Worker error");
                 return Err(e);
             }
         }
@@ -119,7 +119,7 @@ async fn main() -> Result<()> {
             // deregisters, and returns; only then do the writers seal.
             worker.begin_drain();
             if let Err(e) = (&mut run).await {
-                tracing::error!(error = %e, "Worker error while draining");
+                tracing::error!(error = %noetl_worker::scrub::error_for_log(e.as_ref()), "Worker error while draining");
             }
             // noetl/ai-meta#209: the seal has to happen HERE, awaited, before
             // `main` returns.  This branch used to log and fall straight through

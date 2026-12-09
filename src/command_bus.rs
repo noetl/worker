@@ -239,7 +239,7 @@ pub(crate) fn scan_command_subjects(
                 cursor = b.last().map(|r| r.global_sequence).unwrap_or(cursor);
             }
             Err(e) => {
-                tracing::warn!(shard, error = %e, "command-bus subject seed read failed; reporting what was scanned");
+                tracing::warn!(shard, error = %crate::scrub::error_for_log(&e), "command-bus subject seed read failed; reporting what was scanned");
                 break;
             }
         }
@@ -942,7 +942,7 @@ impl CommandSource for EhdbCommandSource {
                     Err(e) => {
                         crate::metrics::record_ehdb_claim_reconnect("commands", "connect_failed");
                         crate::metrics::record_claim_loop_failure();
-                        tracing::warn!(claim_addr = %self.claim_addr, error = %e, "EHDB claim connect failed; retrying");
+                        tracing::warn!(claim_addr = %self.claim_addr, error = %crate::scrub::error_for_log(&e), "EHDB claim connect failed; retrying");
                         tokio::time::sleep(Duration::from_millis(250)).await;
                         continue;
                     }
@@ -1049,7 +1049,7 @@ impl CommandSource for EhdbCommandSource {
                         claim_addr = %self.claim_addr,
                         member = self.member,
                         filter = %self.filter,
-                        error = %e,
+                        error = %crate::scrub::error_for_log(&e),
                         "EHDB claim_next failed; reconnecting to the claim coordinator"
                     );
                     self.pull = None;

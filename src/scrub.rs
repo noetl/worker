@@ -308,9 +308,16 @@ pub const UNPARSEABLE_URL: &str = "<unparseable url>";
 
 /// Log-safe form of a URL (audit F15).
 ///
-/// Keeps the scheme, host, port, and path.  Any userinfo (`user:pass@`) is
-/// replaced with `***@`.  The query string and the fragment are dropped:
-/// both are common places for tokens (`?access_token=`, `#token=`).
+/// Keeps the scheme, host, port, and path.  Any userinfo (`user:pass@`,
+/// including an empty user `nats://:secret@host` and a password that contains
+/// an unencoded `/`) is replaced with `***@`.  Percent-encoded userinfo is
+/// replaced the same way, before the `url` crate parses it.  The query string
+/// and the fragment are dropped: both are common places for tokens.
+///
+/// The authority scan is on the raw text after `://`, up to the first `?` or
+/// `#`.  When that span contains `@`, everything before the last `@` is
+/// userinfo.  The `url` crate would otherwise end the authority at an
+/// unencoded `/` and leave the rest of the password in the path.
 ///
 /// A value [`url::Url`] cannot parse, or that parses without a host, becomes
 /// [`UNPARSEABLE_URL`].  The raw string is never returned.  `strip_userinfo`
@@ -322,27 +329,205 @@ pub const UNPARSEABLE_URL: &str = "<unparseable url>";
 /// from that normalization (scheme and host case, default ports, an empty
 /// HTTP path gaining a trailing `/`).
 pub fn redact_url_for_log(raw: &str) -> String {
-    let Ok(mut url) = url::Url::parse(raw.trim()) else {
+    let prepared = hoist_raw_userinfo(raw.trim());
+    let Ok(mut url) = url::Url::parse(&prepared) else {
         return UNPARSEABLE_URL.to_string();
     };
     // `user:secret@host` parses as a cannot-be-a-base URL (scheme `user`,
     // secret in the path).  A connection URL we are willing to log has a host.
+    // `is_none_or` is 1.82. This crate has no `rust-version`; rust-toolchain.toml
+    // pins 1.99.0.
     if url.host_str().is_none_or(|h| h.is_empty()) {
         return UNPARSEABLE_URL.to_string();
     }
-    let has_userinfo = !url.username().is_empty() || url.password().is_some();
-    if has_userinfo && (url.set_username("***").is_err() || url.set_password(None).is_err()) {
+    if (!url.username().is_empty() || url.password().is_some())
+        && (url.set_username("***").is_err() || url.set_password(None).is_err())
+    {
         return UNPARSEABLE_URL.to_string();
     }
     url.set_query(None);
     url.set_fragment(None);
-    let redacted = url.to_string();
-    // `***` is unreserved in userinfo, so the serializer must keep the marker
-    // literal.  If it did not, the password may still be in the string.
-    if has_userinfo && !redacted.contains("***@") {
+    url.to_string()
+}
+
+/// MCP catalog endpoints often carry a secret in the path.  Log only
+/// `scheme://host[:port]`, and `/***` when the path is non-empty.  Userinfo
+/// and the query are dropped.
+pub fn redact_mcp_endpoint_for_log(raw: &str) -> String {
+    let prepared = hoist_raw_userinfo(raw.trim());
+    let Ok(mut url) = url::Url::parse(&prepared) else {
+        return UNPARSEABLE_URL.to_string();
+    };
+    if (!url.username().is_empty() || url.password().is_some())
+        && (url.set_username("").is_err() || url.set_password(None).is_err())
+    {
         return UNPARSEABLE_URL.to_string();
     }
-    redacted
+    url.set_query(None);
+    url.set_fragment(None);
+    let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
+        return UNPARSEABLE_URL.to_string();
+    };
+    let mut out = format!("{}://", url.scheme());
+    if host.contains(':') && !host.starts_with('[') {
+        out.push('[');
+        out.push_str(host);
+        out.push(']');
+    } else {
+        out.push_str(host);
+    }
+    if let Some(port) = url.port() {
+        out.push(':');
+        out.push_str(&port.to_string());
+    }
+    let path = url.path();
+    if !path.is_empty() && path != "/" {
+        out.push_str("/***");
+    }
+    out
+}
+
+/// Replace raw userinfo, including a password that contains `/` or `%XX`,
+/// with `***@` before [`url::Url`] parses the string.
+///
+/// The authority span is the text after `://` up to the first `?` or `#`.
+/// When it contains `@`, everything before the last `@` is userinfo.
+fn hoist_raw_userinfo(raw: &str) -> String {
+    let Some(scheme_end) = raw.find("://") else {
+        return raw.to_string();
+    };
+    let scheme = &raw[..scheme_end];
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'.' || b == b'-')
+    {
+        return raw.to_string();
+    }
+    let after = &raw[scheme_end + 3..];
+    let auth_end = after.find(['?', '#']).unwrap_or(after.len());
+    let segment = &after[..auth_end];
+    let tail = &after[auth_end..];
+    let Some(at) = segment.rfind('@') else {
+        return raw.to_string();
+    };
+    let host_and_rest = &segment[at + 1..];
+    if host_and_rest.is_empty() {
+        return raw.to_string();
+    }
+    format!("{scheme}://***@{host_and_rest}{tail}")
+}
+
+/// Log-safe display of an error.
+///
+/// A [`reqwest::Error`]'s `Display` appends ` for url (...)`, and that URL can
+/// carry `NOETL_SERVER_URL` userinfo or a query token.  [`reqwest::Error::without_url`]
+/// drops it, but it takes the error by value.  This walks the source chain on
+/// a reference, removes that same span (the URL [`reqwest::Error::url`] would
+/// hand to `without_url`), and runs any URL still left in the text through
+/// [`redact_url_for_log`].
+///
+/// When nothing in the chain contained a URL, the historical top-level
+/// `Display` is returned unchanged.
+pub fn error_for_log(err: &(dyn std::error::Error + 'static)) -> String {
+    let (raw, safe) = error_chain(err);
+    if raw == safe {
+        err.to_string()
+    } else {
+        safe.join(": ")
+    }
+}
+
+/// Full source chain, with request URLs removed.  Use this where `{:#}` was
+/// required so a cause (a serde key, a connect error) is not discarded.
+pub fn error_chain_for_log(err: &(dyn std::error::Error + 'static)) -> String {
+    error_chain(err).1.join(": ")
+}
+
+/// Owned reqwest error whose `Display` and `Debug` omit the request URL.
+pub fn reqwest_without_url(err: reqwest::Error) -> reqwest::Error {
+    err.without_url()
+}
+
+/// Replace every URL in `text` with [`redact_url_for_log`].
+pub fn scrub_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let Some(rel) = text[i..].find("://") else {
+            out.push_str(&text[i..]);
+            break;
+        };
+        let sep = i + rel;
+        let mut scheme_start = sep;
+        while scheme_start > i {
+            let b = text.as_bytes()[scheme_start - 1];
+            if b.is_ascii_alphanumeric() || b == b'+' || b == b'.' || b == b'-' {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        if scheme_start == sep {
+            out.push_str(&text[i..sep + 3]);
+            i = sep + 3;
+            continue;
+        }
+        let mut end = sep + 3;
+        while end < text.len() {
+            let b = text.as_bytes()[end];
+            if b.is_ascii_whitespace()
+                || matches!(b, b')' | b'"' | b'\'' | b',' | b'<' | b'>' | b']' | b'}')
+            {
+                break;
+            }
+            end += 1;
+        }
+        out.push_str(&text[i..scheme_start]);
+        out.push_str(&redact_url_for_log(&text[scheme_start..end]));
+        i = end;
+    }
+    out
+}
+
+fn error_chain(err: &(dyn std::error::Error + 'static)) -> (Vec<String>, Vec<String>) {
+    let mut raw = Vec::new();
+    let mut safe = Vec::new();
+    push_chain(err, &mut raw, &mut safe, 0);
+    (raw, safe)
+}
+
+fn push_chain(
+    err: &(dyn std::error::Error + 'static),
+    raw: &mut Vec<String>,
+    safe: &mut Vec<String>,
+    depth: usize,
+) {
+    if depth > 12 {
+        return;
+    }
+    let shown = err.to_string();
+    let redacted = if let Some(re) = err.downcast_ref::<reqwest::Error>() {
+        display_reqwest_without_url(re)
+    } else {
+        scrub_urls_in_text(&shown)
+    };
+    raw.push(shown);
+    safe.push(redacted);
+    if let Some(source) = err.source() {
+        push_chain(source, raw, safe, depth + 1);
+    }
+}
+
+/// `Display` of `err.without_url()`, computed from a reference.
+fn display_reqwest_without_url(err: &reqwest::Error) -> String {
+    let shown = err.to_string();
+    let stripped = if let Some(url) = err.url() {
+        shown.replacen(&format!(" for url ({url})"), "", 1)
+    } else {
+        shown
+    };
+    scrub_urls_in_text(&stripped)
 }
 
 #[cfg(test)]
@@ -707,9 +892,129 @@ mod tests {
         ];
         for raw in samples {
             let out = redact_url_for_log(raw);
-            assert_eq!(out, UNPARSEABLE_URL, "input {raw:?} produced {out:?}");
+            assert_eq!(out, UNPARSEABLE_URL, "input produced {out}");
             assert!(!out.contains("s3cret"));
             assert_ne!(out, raw);
         }
+    }
+
+    #[test]
+    fn redact_url_for_log_slash_in_the_password_does_not_land_in_the_path() {
+        let out = redact_url_for_log("http://admin:1234/xyz@noetl.example/api");
+        assert_eq!(out, "http://***@noetl.example/api");
+        assert!(!out.contains("1234"));
+        assert!(!out.contains("xyz"));
+        assert!(!out.contains("admin"));
+    }
+
+    #[test]
+    fn redact_url_for_log_percent_encoded_userinfo() {
+        let out = redact_url_for_log("http://alice:s%33cret@noetl.example:8082/api");
+        assert_eq!(out, "http://***@noetl.example:8082/api");
+        assert!(!out.contains("s%33cret"));
+        assert!(!out.contains("alice"));
+        let encoded_slash = redact_url_for_log("http://admin:1234%2Fxyz@noetl.example/api");
+        assert_eq!(encoded_slash, "http://***@noetl.example/api");
+        assert!(!encoded_slash.contains("1234"));
+        assert!(!encoded_slash.contains("%2F"));
+    }
+
+    #[test]
+    fn redact_url_for_log_scheme_less_is_unparseable() {
+        let out = redact_url_for_log("user:s3cret@noetl.example/api");
+        assert_eq!(out, UNPARSEABLE_URL);
+        assert!(!out.contains("s3cret"));
+        assert!(!out.contains("noetl.example"));
+    }
+
+    #[test]
+    fn redact_url_for_log_empty_user_password_only() {
+        let nats = redact_url_for_log("nats://:s3cret@nats.example:4222");
+        assert_eq!(nats, "nats://***@nats.example:4222");
+        assert!(!nats.contains("s3cret"));
+        let http = redact_url_for_log("http://:s3cret@noetl.example:8082/api");
+        assert_eq!(http, "http://***@noetl.example:8082/api");
+        assert!(!http.contains("s3cret"));
+    }
+
+    #[test]
+    fn redact_mcp_endpoint_keeps_origin_and_hides_the_path() {
+        assert_eq!(
+            redact_mcp_endpoint_for_log(
+                "http://user:s3cret@noetl.example:8082/ehgraph/token-s3cret/mcp?token=t"
+            ),
+            "http://noetl.example:8082/***"
+        );
+        assert_eq!(
+            redact_mcp_endpoint_for_log("https://h/mcp"),
+            "https://h/***"
+        );
+        // An empty path (`/` after the parser normalizes it) is not `/***`.
+        assert_eq!(
+            redact_mcp_endpoint_for_log("http://noetl.example:8082"),
+            "http://noetl.example:8082"
+        );
+        assert_eq!(
+            redact_mcp_endpoint_for_log("http://noetl.example:8082/"),
+            "http://noetl.example:8082"
+        );
+        assert_eq!(
+            redact_mcp_endpoint_for_log("http://[2001:db8::1]:9090/mcp"),
+            "http://[2001:db8::1]:9090/***"
+        );
+        let garbage = redact_mcp_endpoint_for_log("not a url");
+        assert_eq!(garbage, UNPARSEABLE_URL);
+    }
+
+    #[tokio::test]
+    async fn reqwest_error_log_omits_userinfo_and_query() {
+        let err = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(200))
+            .timeout(std::time::Duration::from_millis(500))
+            .build()
+            .expect("client")
+            .get("http://user:pass@127.0.0.1:1/x?token=t")
+            .send()
+            .await
+            .expect_err("port 1 refuses the connection");
+        let raw = err.to_string();
+        // reqwest 0.12 drops userinfo from the error URL and keeps the query.
+        // The query is the leak this test has to close. `pass` must not appear
+        // either, including if a future client starts printing userinfo again.
+        assert!(
+            raw.contains("token=t"),
+            "the fixture must carry the query so the assertion can fail closed"
+        );
+        let logged = error_for_log(&err);
+        assert!(
+            !logged.contains("pass") && !logged.contains("token=t"),
+            "log form still has userinfo or query"
+        );
+        assert!(!logged.contains("for url"));
+        // `without_url` is the reqwest API for the same strip. The log form
+        // must be at least as strict as that Display.
+        let stripped = reqwest_without_url(err);
+        let bare = stripped.to_string();
+        assert!(!bare.contains("pass") && !bare.contains("token=t"));
+        assert!(
+            logged.starts_with(&bare),
+            "log form must start with the without_url display"
+        );
+
+        let err = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(200))
+            .timeout(std::time::Duration::from_millis(500))
+            .build()
+            .expect("client")
+            .get("http://user:pass@127.0.0.1:1/x?token=t")
+            .send()
+            .await
+            .expect_err("port 1 refuses the connection");
+        let wrapped = anyhow::Error::from(err).context("emit failed");
+        let logged = error_for_log(wrapped.as_ref());
+        assert!(!logged.contains("pass") && !logged.contains("token=t"));
+        let chain = error_chain_for_log(wrapped.as_ref());
+        assert!(chain.contains("emit failed"));
+        assert!(!chain.contains("pass") && !chain.contains("token=t"));
     }
 }

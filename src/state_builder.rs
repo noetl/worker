@@ -1579,7 +1579,7 @@ impl DrainConfig {
 pub fn spawn_drain(config: DrainConfig, index: SharedWalIndex) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(e) = run_drain_loop(config, index).await {
-            tracing::error!(error = %e, "state-builder drain loop exited with error");
+            tracing::error!(error = %crate::scrub::error_for_log(e.as_ref()), "state-builder drain loop exited with error");
         }
     })
 }
@@ -1725,7 +1725,7 @@ async fn connect_with_backoff(
                     crate::metrics::set_state_builder_healthy(false);
                 }
                 tracing::warn!(
-                    error = %e,
+                    error = %crate::scrub::error_for_log(e.as_ref()),
                     backoff_ms = backoff.as_millis() as u64,
                     "state-builder connect/create_consumer failed; backing off then retrying (noetl/ai-meta#161)"
                 );
@@ -2273,7 +2273,7 @@ async fn run_drain_loop_nats(config: DrainConfig, index: SharedWalIndex) -> Resu
                         crate::metrics::record_state_builder_consumer_recreate("drain_dead");
                         crate::metrics::set_state_builder_healthy(false);
                         tracing::warn!(
-                            error = %e,
+                            error = %crate::scrub::error_for_log(&e),
                             "state-builder consumer dead (NATS bounce / orphaned consumer); tearing down + recreating (noetl/ai-meta#161)"
                         );
                         let (c, k) = connect_with_backoff(
@@ -2290,7 +2290,7 @@ async fn run_drain_loop_nats(config: DrainConfig, index: SharedWalIndex) -> Resu
                         crate::metrics::set_state_builder_healthy(true);
                     } else {
                         tracing::warn!(
-                            error = %e,
+                            error = %crate::scrub::error_for_log(&e),
                             "state-builder consumer error (dead signal); will recreate if sustained (noetl/ai-meta#161)"
                         );
                         tokio::time::sleep(REBUILD_BACKOFF_MIN).await;
@@ -2298,7 +2298,7 @@ async fn run_drain_loop_nats(config: DrainConfig, index: SharedWalIndex) -> Resu
                     continue;
                 }
                 dead_since = None;
-                tracing::warn!(error = %e, "state-builder batch failed; backing off");
+                tracing::warn!(error = %crate::scrub::error_for_log(&e), "state-builder batch failed; backing off");
                 tokio::time::sleep(config.idle_sleep).await;
                 continue;
             }
@@ -2332,7 +2332,7 @@ async fn run_drain_loop_nats(config: DrainConfig, index: SharedWalIndex) -> Resu
                         dead_msg = Some(e.to_string());
                         break;
                     }
-                    tracing::warn!(error = %e, "state-builder message error");
+                    tracing::warn!(error = %crate::scrub::error_for_log(e.as_ref()), "state-builder message error");
                     continue;
                 }
             };
@@ -2385,7 +2385,7 @@ async fn run_drain_loop_nats(config: DrainConfig, index: SharedWalIndex) -> Resu
                 crate::metrics::record_state_builder_consumer_recreate("drain_dead");
                 crate::metrics::set_state_builder_healthy(false);
                 tracing::warn!(
-                    error = %err,
+                    error = %crate::scrub::scrub_urls_in_text(&err),
                     "state-builder consumer dead mid-drain (NATS bounce / orphaned consumer); recreating (noetl/ai-meta#161)"
                 );
                 let (c, k) =
@@ -2398,7 +2398,7 @@ async fn run_drain_loop_nats(config: DrainConfig, index: SharedWalIndex) -> Resu
                 crate::metrics::set_state_builder_healthy(true);
             } else {
                 tracing::warn!(
-                    error = %err,
+                    error = %crate::scrub::scrub_urls_in_text(&err),
                     "state-builder consumer error mid-drain (dead signal); will recreate if sustained (noetl/ai-meta#161)"
                 );
                 tokio::time::sleep(REBUILD_BACKOFF_MIN).await;
@@ -2461,13 +2461,16 @@ fn parse_nats_credentials(nats_url: &str) -> (String, Option<String>, Option<Str
                 .unwrap_or_else(|_| pass.to_string());
             (strip_userinfo(nats_url), Some(user), Some(pass))
         }
-        _ => (nats_url.to_string(), None, None),
+        // Same as the materializer: `:secret@` has an empty username, so the
+        // extract branch does not take it. The dial string still must not
+        // carry the password into async-nats's DEBUG handshake log.
+        _ => (strip_userinfo(nats_url), None, None),
     }
 }
 
 fn strip_userinfo(nats_url: &str) -> String {
     match url::Url::parse(nats_url) {
-        Ok(mut u) if !u.username().is_empty() => {
+        Ok(mut u) if !u.username().is_empty() || u.password().is_some() => {
             let _ = u.set_username("");
             let _ = u.set_password(None);
             u.to_string()
@@ -2641,7 +2644,7 @@ pub async fn rehydrate_execution_from_wal(
     let (_client, consumer) = match connect.await {
         Ok(pair) => pair,
         Err(e) => {
-            tracing::warn!(execution_id, error = %e, "state-builder cold-rebuild connect failed (noetl/ai-meta#166)");
+            tracing::warn!(execution_id, error = %crate::scrub::error_for_log(e.as_ref()), "state-builder cold-rebuild connect failed (noetl/ai-meta#166)");
             return 0;
         }
     };

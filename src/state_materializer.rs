@@ -291,7 +291,7 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         if let Err(e) = run_loop(config, client).await {
-            tracing::error!(error = %e, "state materializer loop exited with error");
+            tracing::error!(error = %crate::scrub::error_for_log(e.as_ref()), "state materializer loop exited with error");
         }
     })
 }
@@ -428,7 +428,7 @@ async fn run_loop(config: StateMaterializerConfig, client: ControlPlaneClient) -
         {
             Ok(o) => o,
             Err(e) => {
-                tracing::warn!(error = %e, "state materializer drain failed; backing off");
+                tracing::warn!(error = %crate::scrub::error_for_log(e.as_ref()), "state materializer drain failed; backing off");
                 tokio::time::sleep(config.error_backoff).await;
                 continue;
             }
@@ -621,7 +621,7 @@ async fn write_shard(
         }
         Err(e) => {
             tally.errors += 1;
-            tracing::warn!(execution_id, object_key = %key, error = %e, "state materializer object_put failed (shadow)");
+            tracing::warn!(execution_id, object_key = %key, error = %crate::scrub::error_for_log(e.as_ref()), "state materializer object_put failed (shadow)");
         }
     }
 }

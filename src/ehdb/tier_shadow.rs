@@ -129,7 +129,7 @@ pub async fn append(tier: StoreTier, partition: &str, record: &str) -> Option<&'
     );
     if let Err(e) = &reply {
         tracing::debug!(
-            tier = tier.as_str(), partition, error = %e,
+            tier = tier.as_str(), partition, error = %crate::scrub::scrub_urls_in_text(e),
             "EHDB shadow tier append failed (non-fatal; the authoritative write already succeeded)"
         );
     }

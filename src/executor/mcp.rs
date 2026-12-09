@@ -48,7 +48,6 @@ pub(crate) const CATALOG_PREFIX: &str = "mcp/";
 /// The per-step policy key. Removed from the config before dispatch.
 pub(crate) const POLICY_KEY: &str = "on_provider_error";
 
-
 // ===========================================================================
 // 1. server: mcp/<path>
 // ===========================================================================
@@ -136,8 +135,12 @@ pub(crate) fn endpoint_from_resource(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| invalid("kind: Mcp resource has no spec.url".to_string()))?;
-    let parsed = reqwest::Url::parse(url)
-        .map_err(|e| invalid(format!("spec.url '{url}' is not a URL: {e}")))?;
+    let parsed = reqwest::Url::parse(url).map_err(|_| {
+        invalid(format!(
+            "spec.url {} is not a URL",
+            crate::scrub::UNPARSEABLE_URL
+        ))
+    })?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(invalid(format!(
             "spec.url scheme '{}' is not http or https",
@@ -257,7 +260,9 @@ pub struct WorkerMcpTool {
 
 impl WorkerMcpTool {
     pub fn new() -> Self {
-        Self { inner: McpTool::new() }
+        Self {
+            inner: McpTool::new(),
+        }
     }
 }
 
@@ -296,10 +301,10 @@ impl Tool for WorkerMcpTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use axum::http::HeaderMap as AxHeaders;
     use axum::routing::post;
     use axum::{Json, Router};
+    use serde_json::json;
     use std::sync::{Arc, Mutex};
 
     // ---- catalog resolution ------------------------------------------------
@@ -607,5 +612,4 @@ mod tests {
         assert!(!d.to_string().contains("good"));
         assert!(mcp_transport_error("mcp", Some(&d)).is_some());
     }
-
 }
