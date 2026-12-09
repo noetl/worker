@@ -408,19 +408,21 @@ pub fn reqwest_without_url(err: reqwest::Error) -> reqwest::Error {
 /// `[A-Za-z0-9+.-]`.  That is linear: a scheme-character run is walked at
 /// most once per colon.  It matches `scheme://` after a comma or a
 /// non-scheme prefix (`-http://`, `1http://`).  Each span runs to Unicode
-/// whitespace, the next scheme, or the end of the text.  A trailing
-/// `)"'>]}` is peeled off and put back only when its opener is the character
-/// immediately before the scheme.
+/// whitespace, the end of the text, or a later `scheme://` that begins after
+/// this URL's authority has ended.  Authority ends at the first `/`, `?`,
+/// `#`, or whitespace after `://`.  A `scheme://` inside the authority, as in
+/// `postgres://admin:abc://d@h`, stays in the span.  When `@` or `%40` appears
+/// before the authority ends, [`redact_url_for_log`] returns `scheme://***`
+/// and the userinfo is not echoed.  A trailing `)"'>]}` is peeled off and put
+/// back only when its opener is the character immediately before the scheme.
 ///
 /// A credential is detected only when a `scheme://` form is present.  These
 /// are left unchanged:
 ///
 /// - scheme-less `user:pass@host`
-/// - single-slash or backslash forms (`http:/...`, `http:\\...`, `C:\\Users`)
+/// - single-slash and backslash forms (`http:/...`, `http:\\...`, `C:\\Users`)
 /// - a fully percent-encoded URL (no literal `scheme://`)
 /// - a space inside userinfo (`http://u:se cret@h`), which splits the span
-/// - the raw MCP endpoint still passed to noetl-tools (tools follow-up)
-/// - an async-nats DEBUG line that prints a query or a path
 pub fn scrub_urls_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -533,6 +535,11 @@ fn last_at_marker(s: &str) -> Option<(usize, usize)> {
 }
 
 /// End of the span that starts at a scheme, exclusive.
+///
+/// A later `scheme://` does not start a new span until this URL's authority
+/// has ended.  Authority ends at the first `/`, `?`, `#`, or whitespace after
+/// `://`.  An `@` or `%40` before that stays inside the span, so
+/// [`redact_url_for_log`] returns `scheme://***` and the userinfo is not echoed.
 fn url_span_end(text: &str, scheme_at: usize) -> usize {
     let Some(rel) = text[scheme_at..].find(':') else {
         return text.len();
@@ -542,6 +549,7 @@ fn url_span_end(text: &str, scheme_at: usize) -> usize {
         return text.len();
     };
     let mut i = colon + sep;
+    let mut in_authority = true;
     while i < text.len() {
         let Some(c) = text[i..].chars().next() else {
             return text.len();
@@ -549,7 +557,11 @@ fn url_span_end(text: &str, scheme_at: usize) -> usize {
         if c.is_whitespace() {
             return i;
         }
-        if c == ':' {
+        if in_authority {
+            if matches!(c, '/' | '?' | '#') {
+                in_authority = false;
+            }
+        } else if c == ':' {
             if let Some(next) = scheme_start_before_colon(text, i).filter(|next| *next > scheme_at)
             {
                 return next;
@@ -1002,6 +1014,8 @@ mod tests {
             "http://[::1",
             "user:s3cret@host",
             "/api?token=s3cret",
+            "http:/x",
+            "http:\\x",
         ];
         for raw in samples {
             let out = redact_url_for_log(raw);
@@ -1069,6 +1083,22 @@ mod tests {
 
         let mail = "ping alice@example.com today";
         assert_eq!(scrub_urls_in_text(mail), mail);
+
+        // A `scheme://` inside the authority stays in the span. Splitting it
+        // used to log `postgres://adminabc://***`.
+        for raw in [
+            "postgres://admin:abc://d@h",
+            "postgres://admin:x://y:z@db/app",
+            "https://u:p://q@host:5432/x?y=1",
+        ] {
+            let out = scrub_urls_in_text(raw);
+            let scheme = raw.split_once("://").unwrap().0;
+            assert_eq!(out, format!("{scheme}://***"), "{raw}");
+            assert_secrets_absent(&out, &["admin", "abc", "d"]);
+        }
+
+        let pair = scrub_urls_in_text("http://a.example/x https://b.example/y");
+        assert_eq!(pair, "http://a.example/*** https://b.example/***");
     }
 
     #[test]
@@ -1081,6 +1111,9 @@ mod tests {
             "C:\\Users\\alice",
             "path:/tmp/report",
             "/usr/bin:/bin",
+            "Type::Assoc@rev",
+            "{\"email\":\"alice@example.com\"}",
+            "D:/data",
         ];
         for sample in samples {
             assert_eq!(scrub_urls_in_text(sample), sample, "{sample}");
