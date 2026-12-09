@@ -310,10 +310,10 @@ pub const UNPARSEABLE_URL: &str = "<unparseable url>";
 ///
 /// Logs show the origin only.  Path, query, and fragment text is never copied
 /// into the result: a non-empty path, or any query or fragment, becomes
-/// `/***`.  An `@` or `%40` anywhere after the scheme separator (`://`, `:/`,
-/// or `:\\`) is `scheme://***`.  That covers userinfo, a slash inside a
-/// password, a path segment, and a percent-encoded `@`.  No recognizable
-/// scheme, or a parse failure, is [`UNPARSEABLE_URL`].
+/// `/***`.  An `@` or `%40` anywhere after `://` is `scheme://***`.  That
+/// covers userinfo, a slash inside a password, a path segment, and a
+/// percent-encoded `@`.  `%4A` is not an `@`.  No recognizable `scheme://`,
+/// or a parse failure, is [`UNPARSEABLE_URL`].
 ///
 /// `strip_userinfo` in the NATS dial path is a different helper: it prepares
 /// an address for `connect` and, on a parse failure, returns the input
@@ -341,8 +341,8 @@ pub fn redact_url_for_log(raw: &str) -> String {
 }
 
 /// MCP catalog endpoints.  Same fail-closed rule as [`redact_url_for_log`]:
-/// `@` or `%40` after the scheme separator is `scheme://***`, otherwise the
-/// origin, with `/***` when anything followed the host.
+/// `@` or `%40` after `://` is `scheme://***`, otherwise the origin, with
+/// `/***` when anything followed the host.
 pub fn redact_mcp_endpoint_for_log(raw: &str) -> String {
     redact_url_for_log(raw)
 }
@@ -402,36 +402,39 @@ pub fn reqwest_without_url(err: reqwest::Error) -> reqwest::Error {
     err.without_url()
 }
 
-/// Replace URL and `user:secret@host` spans in `text`.
+/// Replace `scheme://` spans in `text`.
 ///
-/// Scheme spans are found by each `:` followed by `/` or `\`, then a backward
-/// walk over `[A-Za-z0-9+.-]`.  That is linear: a scheme-character run is
-/// walked at most once per colon.  It matches `scheme://`, `scheme:/`, and
-/// `scheme:\\`, including after a comma or a non-scheme prefix (`-http://`,
-/// `1http://`).  Each span runs to Unicode whitespace, the next scheme, or
-/// the end of the text.  A trailing `)"'>]}` is peeled off and put back only
-/// when its opener is the character immediately before the scheme.
+/// Spans are found by each `:` followed by `//`, then a backward walk over
+/// `[A-Za-z0-9+.-]`.  That is linear: a scheme-character run is walked at
+/// most once per colon.  It matches `scheme://` after a comma or a
+/// non-scheme prefix (`-http://`, `1http://`).  Each span runs to Unicode
+/// whitespace, the next scheme, or the end of the text.  A trailing
+/// `)"'>]}` is peeled off and put back only when its opener is the character
+/// immediately before the scheme.
 ///
-/// After that, a whitespace-delimited token that contains `@` or `%40` with a
-/// `:` somewhere before it becomes `***@` plus the text after the last marker,
-/// cut at `/`, `?`, or `#`.  `alice@example.com` has no colon, so it stays.
+/// A credential is detected only when a `scheme://` form is present.  These
+/// are left unchanged:
 ///
-/// A space inside userinfo (`http://u:se cret@h`) splits the token, so the
-/// password half cannot be tied back to the scheme.  That case is left as-is.
+/// - scheme-less `user:pass@host`
+/// - single-slash or backslash forms (`http:/...`, `http:\\...`, `C:\\Users`)
+/// - a fully percent-encoded URL (no literal `scheme://`)
+/// - a space inside userinfo (`http://u:se cret@h`), which splits the span
+/// - the raw MCP endpoint still passed to noetl-tools (tools follow-up)
+/// - an async-nats DEBUG line that prints a query or a path
 pub fn scrub_urls_in_text(text: &str) -> String {
-    let mut with_schemes = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while let Some(scheme_at) = find_scheme(text, i) {
-        with_schemes.push_str(&text[i..scheme_at]);
+        out.push_str(&text[i..scheme_at]);
         let end = url_span_end(text, scheme_at);
         let span = &text[scheme_at..end];
         let (core, peeled) = peel_trailing_closer(text, scheme_at, span);
-        with_schemes.push_str(&redact_url_for_log(core));
-        with_schemes.push_str(peeled);
+        out.push_str(&redact_url_for_log(core));
+        out.push_str(peeled);
         i = end;
     }
-    with_schemes.push_str(&text[i..]);
-    redact_userinfo_tokens(&with_schemes)
+    out.push_str(&text[i..]);
+    out
 }
 
 /// Next scheme start at or after `from`.  Searches colons, not every byte.
@@ -452,13 +455,12 @@ fn find_scheme(text: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// Bytes from `colon` through the separator: 3 for `://`, 2 for `:/` or `:\`.
+/// Bytes from `colon` through `://`.  `:/` and `:\` are not separators:
+/// they occur in Windows paths, `path:/tmp`, and `PATH` lists.
 fn separator_len(text: &str, colon: usize) -> Option<usize> {
     let after = text.get(colon + 1..)?;
     if after.starts_with("//") {
         Some(3)
-    } else if after.starts_with('/') || after.starts_with('\\') {
-        Some(2)
     } else {
         None
     }
@@ -504,7 +506,10 @@ fn contains_at_marker(s: &str) -> bool {
     last_at_marker(s).is_some()
 }
 
-/// Start index and byte length of the last `@` or `%40` (any hex case).
+/// Start index and byte length of the last `@` or `%40`.
+///
+/// Hex digits are compared case-insensitively.  `4` and `0` have no letter
+/// forms, so only the spelling `%40` matches.  `%4A` is `J`, not `@`.
 fn last_at_marker(s: &str) -> Option<(usize, usize)> {
     let b = s.as_bytes();
     let mut found = None;
@@ -515,8 +520,8 @@ fn last_at_marker(s: &str) -> Option<(usize, usize)> {
             i += 1;
         } else if i + 3 <= b.len()
             && b[i] == b'%'
-            && b[i + 1] == b'4'
-            && (b[i + 2] == b'0' || b[i + 2] == b'A' || b[i + 2] == b'a')
+            && b[i + 1].eq_ignore_ascii_case(&b'4')
+            && b[i + 2].eq_ignore_ascii_case(&b'0')
         {
             found = Some((i, 3));
             i += 3;
@@ -553,43 +558,6 @@ fn url_span_end(text: &str, scheme_at: usize) -> usize {
         i += c.len_utf8();
     }
     text.len()
-}
-
-/// `***@` plus the host-side text after the last `@` / `%40`, cut at `/ ? #`.
-///
-/// Tokens with no colon before the marker (plain emails) are unchanged.
-fn redact_userinfo_tokens(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    let mut token_at: Option<usize> = None;
-    while i < text.len() {
-        let c = text[i..].chars().next().unwrap();
-        if c.is_whitespace() {
-            if let Some(start) = token_at.take() {
-                out.push_str(&redact_userinfo_token(&text[start..i]));
-            }
-            out.push(c);
-        } else if token_at.is_none() {
-            token_at = Some(i);
-        }
-        i += c.len_utf8();
-    }
-    if let Some(start) = token_at {
-        out.push_str(&redact_userinfo_token(&text[start..]));
-    }
-    out
-}
-
-fn redact_userinfo_token(token: &str) -> String {
-    let Some((at, len)) = last_at_marker(token) else {
-        return token.to_string();
-    };
-    if !token[..at].contains(':') {
-        return token.to_string();
-    }
-    let rest = &token[at + len..];
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    format!("***@{}", &rest[..end])
 }
 
 /// Peel one trailing closer when its opener is the char before the scheme.
@@ -970,8 +938,11 @@ mod tests {
                 "postgres://***",
                 &["%3A", "%40", "u%3A", "p%40"],
             ),
-            ("http:/u:secret@h", "http://***", &["secret", "u:"]),
-            ("http:\\u:secret@h", "http://***", &["secret", "u:"]),
+            (
+                "postgres://admin:Pa55word:\\x@db/app",
+                "postgres://***",
+                &["admin", "Pa55word", "pa55word", "adminpa55word"],
+            ),
         ];
         for (raw, expect, secrets) in cases {
             let out = redact_url_for_log(raw);
@@ -1013,6 +984,11 @@ mod tests {
         let query = redact_url_for_log("http://noetl.example:8082/?access_token=s3cret#frag");
         assert_eq!(query, "http://noetl.example:8082/***");
         assert_secrets_absent(&query, &["s3cret", "access_token", "frag"]);
+        // `%4A` is `J`, not `@`, so the origin stays.
+        assert_eq!(
+            redact_url_for_log("http://noetl.example:8082/a%4Ab"),
+            "http://noetl.example:8082/***"
+        );
     }
 
     #[test]
@@ -1081,22 +1057,34 @@ mod tests {
         assert_eq!(digit, "1http://***");
         assert_secrets_absent(&digit, &["secret", "u:"]);
 
-        let one_slash = scrub_urls_in_text("http:/u:secret@h");
-        assert_eq!(one_slash, "http://***");
-        assert_secrets_absent(&one_slash, &["secret", "u:"]);
-        let backslash = scrub_urls_in_text("http:\\u:secret@h");
-        assert_eq!(backslash, "http://***");
-        assert_secrets_absent(&backslash, &["secret", "u:"]);
+        let backslash_pw = scrub_urls_in_text("postgres://admin:Pa55word:\\x@db/app");
+        assert_eq!(backslash_pw, "postgres://***");
+        assert_secrets_absent(
+            &backslash_pw,
+            &["admin", "Pa55word", "pa55word", "adminpa55word"],
+        );
 
-        let bare = scrub_urls_in_text("cred u:secret@h done");
-        assert_eq!(bare, "cred ***@h done");
-        assert_secrets_absent(&bare, &["secret", "u:"]);
-        let mixed = scrub_urls_in_text("u:secret@http://h");
-        assert_eq!(mixed, "***@http:");
-        assert_secrets_absent(&mixed, &["secret"]);
+        let percent_j = scrub_urls_in_text("see http://noetl.example:8082/a%4Ab");
+        assert_eq!(percent_j, "see http://noetl.example:8082/***");
 
         let mail = "ping alice@example.com today";
         assert_eq!(scrub_urls_in_text(mail), mail);
+    }
+
+    #[test]
+    fn scrub_urls_in_text_leaves_non_urls_unchanged() {
+        let samples = [
+            "key:value@host",
+            "12:30@host",
+            "email:alice@example.com",
+            "ghcr.io/noetl/worker:1.2@sha256:abc",
+            "C:\\Users\\alice",
+            "path:/tmp/report",
+            "/usr/bin:/bin",
+        ];
+        for sample in samples {
+            assert_eq!(scrub_urls_in_text(sample), sample, "{sample}");
+        }
     }
 
     #[test]
