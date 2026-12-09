@@ -308,63 +308,44 @@ pub const UNPARSEABLE_URL: &str = "<unparseable url>";
 
 /// Log-safe form of a URL (audit F15).
 ///
-/// Keeps the scheme, host, port, and path.  Any userinfo (`user:pass@`,
-/// including an empty user `nats://:secret@host` and a password that contains
-/// an unencoded `/`) is replaced with `***@`.  Percent-encoded userinfo is
-/// replaced the same way, before the `url` crate parses it.  The query string
-/// and the fragment are dropped: both are common places for tokens.
+/// Logs show the origin only.  Path, query, and fragment text is never copied
+/// into the result: a non-empty path, or any query or fragment, becomes
+/// `/***`.  An `@` anywhere after `://` — userinfo, a slash inside a password,
+/// or a path segment — is `scheme://***`.  No recognizable scheme, or a parse
+/// failure, is [`UNPARSEABLE_URL`].
 ///
-/// Userinfo is the text before the last `@` that still sits in the authority
-/// (before the first `/`).  A password that itself contains `/`
-/// (`user:1234/xyz@host`) is the exception: the slice before that `/` holds a
-/// `:` and no `@`, and there is a single `@` after it.  An `@` later in the
-/// path is not a userinfo boundary.  When a `/` in the password and an `@` in
-/// the path are both present, the host cannot be told apart from a path
-/// segment, so the result is `scheme://***` and nothing after it.
-///
-/// A value [`url::Url`] cannot parse, or that parses without a host, becomes
-/// [`UNPARSEABLE_URL`].  The raw string is never returned.  `strip_userinfo`
-/// in the NATS dial path is a different helper: it prepares an address for
-/// `connect` and, on a parse failure, returns the input unchanged.  Do not
-/// use it for logs.
-///
-/// Serialization is the `url` crate's own, so a plain URL is unchanged apart
-/// from that normalization (scheme and host case, default ports, an empty
-/// HTTP path gaining a trailing `/`).
+/// `strip_userinfo` in the NATS dial path is a different helper: it prepares
+/// an address for `connect` and, on a parse failure, returns the input
+/// unchanged.  Do not use it for logs.
 pub fn redact_url_for_log(raw: &str) -> String {
-    let prepared = match hoist_raw_userinfo(raw.trim()) {
-        Hoist::Closed(scheme) => return format!("{scheme}://***"),
-        Hoist::Url(prepared) => prepared,
-    };
-    let Ok(mut url) = url::Url::parse(&prepared) else {
+    let raw = raw.trim();
+    let Some(scheme_end) = scheme_name_end(raw, 0) else {
         return UNPARSEABLE_URL.to_string();
     };
-    // `user:secret@host` parses as a cannot-be-a-base URL (scheme `user`,
-    // secret in the path).  A connection URL we are willing to log has a host.
+    let after = &raw[scheme_end + 3..];
+    if after.contains('@') {
+        return format!("{}://***", raw[..scheme_end].to_ascii_lowercase());
+    }
+    let Ok(url) = url::Url::parse(raw) else {
+        return UNPARSEABLE_URL.to_string();
+    };
     // `is_none_or` is 1.82. This crate has no `rust-version`; rust-toolchain.toml
     // pins 1.99.0.
     if url.host_str().is_none_or(|h| h.is_empty()) {
         return UNPARSEABLE_URL.to_string();
     }
-    if (!url.username().is_empty() || url.password().is_some())
-        && (url.set_username("***").is_err() || url.set_password(None).is_err())
-    {
-        return UNPARSEABLE_URL.to_string();
-    }
-    url.set_query(None);
-    url.set_fragment(None);
-    url.to_string()
+    let path = url.path();
+    let mask =
+        (!path.is_empty() && path != "/") || url.query().is_some() || url.fragment().is_some();
+    format_origin(&url, mask)
 }
 
-/// MCP catalog endpoints often carry a secret in the path.  Log only
-/// `scheme://host[:port]`, and `/***` when the path is non-empty.  Userinfo
-/// and the query are dropped.
+/// MCP catalog endpoints.  Origin only: `scheme://host[:port]`, and `/***`
+/// when the path is non-empty.  Parsed with the `url` crate (no userinfo
+/// hoist).  A path `@` stays in the path and is then masked, so it is not
+/// promoted to the host.
 pub fn redact_mcp_endpoint_for_log(raw: &str) -> String {
-    let prepared = match hoist_raw_userinfo(raw.trim()) {
-        Hoist::Closed(scheme) => return format!("{scheme}://***"),
-        Hoist::Url(prepared) => prepared,
-    };
-    let Ok(mut url) = url::Url::parse(&prepared) else {
+    let Ok(mut url) = url::Url::parse(raw.trim()) else {
         return UNPARSEABLE_URL.to_string();
     };
     if (!url.username().is_empty() || url.password().is_some())
@@ -372,8 +353,16 @@ pub fn redact_mcp_endpoint_for_log(raw: &str) -> String {
     {
         return UNPARSEABLE_URL.to_string();
     }
+    let path = url.path();
+    let mask = !path.is_empty() && path != "/";
     url.set_query(None);
     url.set_fragment(None);
+    format_origin(&url, mask)
+}
+
+/// `scheme://host[:port]`, with `/***` when `mask` is set.  IPv6 hosts are
+/// bracketed.  The path itself is not copied.
+fn format_origin(url: &url::Url, mask: bool) -> String {
     let Some(host) = url.host_str().filter(|h| !h.is_empty()) else {
         return UNPARSEABLE_URL.to_string();
     };
@@ -389,79 +378,10 @@ pub fn redact_mcp_endpoint_for_log(raw: &str) -> String {
         out.push(':');
         out.push_str(&port.to_string());
     }
-    let path = url.path();
-    if !path.is_empty() && path != "/" {
+    if mask {
         out.push_str("/***");
     }
     out
-}
-
-/// Outcome of the raw userinfo scan.
-enum Hoist {
-    /// Parse this string.  Userinfo, when there was any, is already `***@`.
-    Url(String),
-    /// A `/` in the password and an `@` in the path both match.  The host
-    /// cannot be separated from a path segment, so drop everything after the
-    /// scheme.
-    Closed(String),
-}
-
-/// Replace raw userinfo with `***@` before [`url::Url`] parses the string.
-///
-/// The authority ends at the first `/` after `://`.  An `@` hoists only when
-/// it occurs before that slash (or there is no slash).  A password containing
-/// `/` is the one exception: the text before the first `/` contains a `:` and
-/// no `@`, and exactly one `@` follows that slash.  Any further `@` is a path
-/// segment; guessing which one ends the userinfo would publish that segment
-/// as the host, so the scan fails closed.
-fn hoist_raw_userinfo(raw: &str) -> Hoist {
-    let Some(scheme_end) = raw.find("://") else {
-        return Hoist::Url(raw.to_string());
-    };
-    let scheme = &raw[..scheme_end];
-    if scheme.is_empty()
-        || !scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'.' || b == b'-')
-    {
-        return Hoist::Url(raw.to_string());
-    }
-    let after = &raw[scheme_end + 3..];
-    let cut = after.find(['?', '#']).unwrap_or(after.len());
-    let body = &after[..cut];
-    let tail = &after[cut..];
-    let slash = body.find('/');
-    let at_in_authority = match slash {
-        Some(slash) => body[..slash].rfind('@'),
-        None => body.rfind('@'),
-    };
-    if let Some(at) = at_in_authority {
-        let host_and_rest = &body[at + 1..];
-        if host_and_rest.is_empty() {
-            return Hoist::Closed(scheme.to_string());
-        }
-        return Hoist::Url(format!("{scheme}://***@{host_and_rest}{tail}"));
-    }
-    let Some(slash) = slash else {
-        return Hoist::Url(raw.to_string());
-    };
-    let pre = &body[..slash];
-    let ats: Vec<usize> = body.match_indices('@').map(|(i, _)| i).collect();
-    let slash_in_password =
-        pre.contains(':') && !pre.contains('@') && ats.iter().any(|at| *at > slash);
-    if !slash_in_password {
-        // The `@` is in the path.  Leave it there; do not promote it to a host.
-        return Hoist::Url(raw.to_string());
-    }
-    if ats.len() != 1 {
-        return Hoist::Closed(scheme.to_string());
-    }
-    let at = ats[0];
-    let host_and_rest = &body[at + 1..];
-    if host_and_rest.is_empty() {
-        return Hoist::Closed(scheme.to_string());
-    }
-    Hoist::Url(format!("{scheme}://***@{host_and_rest}{tail}"))
 }
 
 /// Log-safe display of an error.
@@ -495,95 +415,113 @@ pub fn reqwest_without_url(err: reqwest::Error) -> reqwest::Error {
     err.without_url()
 }
 
-/// Replace every URL in `text` with [`redact_url_for_log`].
+/// Replace every `scheme://` span in `text` with [`redact_url_for_log`].
 ///
-/// A URL token runs until whitespace, or until a closing `"`, `'`, `)`, or
-/// `>` that matches an opener sitting immediately before the scheme.  IPv6
-/// brackets and commas inside userinfo are part of the token.  When the token
-/// does not parse, the whole span through the next whitespace is replaced, so
-/// a character that used to end the scan early (`]`, `,`) cannot leave the
-/// rest of the URL in the log.
+/// A span starts at `[A-Za-z][A-Za-z0-9+.-]*://` and runs to the earliest of
+/// Unicode whitespace, the next `scheme://`, or the end of the text.  A
+/// trailing `)"'>]},` is peeled off and put back only when its opener is the
+/// character immediately before the scheme.  The walk is on char boundaries.
 pub fn scrub_urls_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    let bytes = text.as_bytes();
-    while i < text.len() {
-        let Some(rel) = text[i..].find("://") else {
-            out.push_str(&text[i..]);
-            break;
-        };
-        let sep = i + rel;
-        let mut scheme_start = sep;
-        while scheme_start > i {
-            let b = bytes[scheme_start - 1];
-            if b.is_ascii_alphanumeric() || b == b'+' || b == b'.' || b == b'-' {
-                scheme_start -= 1;
-            } else {
-                break;
-            }
-        }
-        if scheme_start == sep {
-            out.push_str(&text[i..sep + 3]);
-            i = sep + 3;
-            continue;
-        }
-        let end = url_token_end(bytes, scheme_start, sep + 3);
-        let token = &text[scheme_start..end];
-        let redacted = redact_url_for_log(token);
-        out.push_str(&text[i..scheme_start]);
-        if redacted == UNPARSEABLE_URL {
-            let mut ws = end;
-            while ws < bytes.len() && !bytes[ws].is_ascii_whitespace() {
-                ws += 1;
-            }
-            out.push_str(UNPARSEABLE_URL);
-            i = ws;
-        } else {
-            out.push_str(&redacted);
-            i = end;
-        }
+    while let Some(scheme_at) = find_scheme(text, i) {
+        out.push_str(&text[i..scheme_at]);
+        let end = url_span_end(text, scheme_at);
+        let span = &text[scheme_at..end];
+        let (core, peeled) = peel_trailing_closer(text, scheme_at, span);
+        out.push_str(&redact_url_for_log(core));
+        out.push_str(peeled);
+        i = end;
     }
+    out.push_str(&text[i..]);
     out
 }
 
-/// End of one URL token.  `scheme_start` is the first scheme byte, `from` is
-/// the first byte after `://`.
-fn url_token_end(bytes: &[u8], scheme_start: usize, from: usize) -> usize {
-    let opener = if scheme_start > 0 {
-        bytes[scheme_start - 1]
-    } else {
-        0
-    };
-    let closer = match opener {
-        b'(' => Some(b')'),
-        b'"' => Some(b'"'),
-        b'\'' => Some(b'\''),
-        b'<' => Some(b'>'),
-        _ => None,
-    };
+/// Byte index of the next `scheme://` at or after `from` (a char boundary).
+///
+/// A match cannot start in the middle of a scheme (`ttp://` inside `http://`).
+/// It can start mid-token, including right after a comma.
+fn find_scheme(text: &str, from: usize) -> Option<usize> {
     let mut i = from;
-    let mut ipv6 = 0i32;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            break;
+    while i < text.len() {
+        if scheme_name_end(text, i).is_some() && !preceded_by_scheme_char(text, i) {
+            return Some(i);
         }
-        if b == b'[' {
-            ipv6 += 1;
-            i += 1;
-            continue;
-        }
-        if b == b']' && ipv6 > 0 {
-            ipv6 -= 1;
-            i += 1;
-            continue;
-        }
-        if ipv6 == 0 && closer == Some(b) {
-            break;
-        }
-        i += 1;
+        i += text[i..].chars().next()?.len_utf8();
     }
-    i
+    None
+}
+
+fn preceded_by_scheme_char(text: &str, at: usize) -> bool {
+    match text[..at].chars().next_back() {
+        Some(c) => c.is_ascii_alphanumeric() || c == '+' || c == '.' || c == '-',
+        None => false,
+    }
+}
+
+/// If `text[at..]` is `scheme://`, the byte index of the end of the scheme name.
+fn scheme_name_end(text: &str, at: usize) -> Option<usize> {
+    let rest = text.get(at..)?;
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut end = first.len_utf8();
+    for (i, c) in chars {
+        if c.is_ascii_alphanumeric() || c == '+' || c == '.' || c == '-' {
+            end = i + c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if rest[end..].starts_with("://") {
+        Some(at + end)
+    } else {
+        None
+    }
+}
+
+/// End of the span that starts at a scheme, exclusive.
+fn url_span_end(text: &str, scheme_at: usize) -> usize {
+    let Some(first) = text[scheme_at..].chars().next() else {
+        return text.len();
+    };
+    let mut i = scheme_at + first.len_utf8();
+    while i < text.len() {
+        let Some(c) = text[i..].chars().next() else {
+            return text.len();
+        };
+        if c.is_whitespace()
+            || (scheme_name_end(text, i).is_some() && !preceded_by_scheme_char(text, i))
+        {
+            return i;
+        }
+        i += c.len_utf8();
+    }
+    text.len()
+}
+
+/// Peel one trailing closer when its opener is the char before the scheme.
+fn peel_trailing_closer<'a>(text: &str, scheme_at: usize, span: &'a str) -> (&'a str, &'a str) {
+    let Some(last) = span.chars().next_back() else {
+        return (span, "");
+    };
+    let opener = match last {
+        ')' => '(',
+        '"' => '"',
+        '\'' => '\'',
+        '>' => '<',
+        ']' => '[',
+        '}' => '{',
+        _ => return (span, ""),
+    };
+    if text[..scheme_at].ends_with(opener) {
+        let cut = span.len() - last.len_utf8();
+        (&span[..cut], &span[cut..])
+    } else {
+        (span, "")
+    }
 }
 
 fn error_chain(err: &(dyn std::error::Error + 'static)) -> (Vec<String>, Vec<String>) {
@@ -884,98 +822,99 @@ mod tests {
 
     // --- redact_url_for_log (audit F15) ---
 
-    #[test]
-    fn redact_url_for_log_replaces_userinfo() {
-        let http = redact_url_for_log("https://alice:s3cret@noetl.example:8443/api");
-        assert_eq!(http, "https://***@noetl.example:8443/api");
-        assert!(!http.contains("alice"));
-        assert!(!http.contains("s3cret"));
+    fn assert_secrets_absent(out: &str, secrets: &[&str]) {
+        for secret in secrets {
+            assert!(
+                !out.contains(secret),
+                "redacted text still contains a secret substring"
+            );
+        }
+    }
 
-        // Username only, and a password with no username, are both userinfo.
+    #[test]
+    fn redact_url_for_log_at_sign_is_scheme_star_only() {
+        let cases = [
+            (
+                "postgres://u:p,ss@db/x",
+                "postgres://***",
+                &["p,ss", "ss@", "u:"][..],
+            ),
+            (
+                "https://mcp.example/session/@s3cret/mcp",
+                "https://***",
+                &["s3cret", "mcp.example"],
+            ),
+            (
+                "https://mcp.example:8443/session/@s3cret/mcp",
+                "https://***",
+                &["s3cret", "8443", "mcp.example"],
+            ),
+            (
+                "http://[::1]:8443/a/@s/b",
+                "http://***",
+                &["::1", "8443", "/a/", "@s"],
+            ),
+            (
+                "http://admin:1234/xyz@noetl.example/api",
+                "http://***",
+                &["1234", "xyz", "admin", "noetl.example"],
+            ),
+            ("nats://:secret@host", "nats://***", &["secret", "host"]),
+            (
+                "http://alice:s%33cret@noetl.example:8082/api",
+                "http://***",
+                &["s%33cret", "alice", "noetl.example"],
+            ),
+            (
+                "http://admin:1234%2Fxyz@noetl.example/api",
+                "http://***",
+                &["1234", "%2F", "xyz"],
+            ),
+        ];
+        for (raw, expect, secrets) in cases {
+            let out = redact_url_for_log(raw);
+            assert_eq!(out, expect);
+            assert_secrets_absent(&out, secrets);
+        }
+    }
+
+    #[test]
+    fn redact_url_for_log_without_at_is_origin_only() {
         assert_eq!(
-            redact_url_for_log("http://alice@noetl.example/api"),
-            "http://***@noetl.example/api"
+            redact_url_for_log("http://[::1]:8082/x?token=t"),
+            "http://[::1]:8082/***"
         );
-        let pass_only = redact_url_for_log("http://:s3cret@noetl.example:8082/api");
-        assert_eq!(pass_only, "http://***@noetl.example:8082/api");
-        assert!(!pass_only.contains("s3cret"));
-
-        // NATS and database URLs use the same shape.
-        let nats = redact_url_for_log("nats://noetl:s3cret@nats.example:4222");
-        assert_eq!(nats, "nats://***@nats.example:4222");
-        assert!(!nats.contains("s3cret"));
-        let pg = redact_url_for_log("postgres://dbuser:s3cret@db.example:5432/app");
-        assert_eq!(pg, "postgres://***@db.example:5432/app");
-        assert!(!pg.contains("dbuser"));
-        assert!(!pg.contains("s3cret"));
-    }
-
-    #[test]
-    fn redact_url_for_log_drops_query_and_fragment() {
-        let out = redact_url_for_log(
-            "http://noetl.example:8082/api/v1?access_token=s3cret&x=1#frag-s3cret",
+        assert_secrets_absent(
+            &redact_url_for_log("http://[::1]:8082/x?token=t"),
+            &["token=t", "token"],
         );
-        assert_eq!(out, "http://noetl.example:8082/api/v1");
-        assert!(!out.contains('?'));
-        assert!(!out.contains('#'));
-        assert!(!out.contains("access_token"));
-        assert!(!out.contains("s3cret"));
-        assert!(!out.contains("frag"));
-
-        // Userinfo and a query together: both go, host and path stay.
-        let both = redact_url_for_log("https://alice:s3cret@noetl.example/hook?token=s3cret#x");
-        assert_eq!(both, "https://***@noetl.example/hook");
-        assert!(!both.contains("alice"));
-        assert!(!both.contains("s3cret"));
-        assert!(!both.contains("token"));
-    }
-
-    #[test]
-    fn redact_url_for_log_leaves_a_plain_url_apart_from_normalization() {
-        // Already in the form the parser serializes: unchanged.
-        let plain = "http://noetl.example:8082/api/v1";
-        assert_eq!(redact_url_for_log(plain), plain);
+        assert_eq!(
+            redact_url_for_log("http://noetl.example:8082/api/v1"),
+            "http://noetl.example:8082/***"
+        );
         assert_eq!(
             redact_url_for_log("nats://nats.example:4222"),
             "nats://nats.example:4222"
         );
-
-        // Normalization only: scheme and host case, and an empty HTTP path
-        // gains the trailing slash the parser emits.
         assert_eq!(
             redact_url_for_log("HTTP://Noetl.Example:8082"),
-            "http://noetl.example:8082/"
+            "http://noetl.example:8082"
         );
-        // Default port is omitted.
         assert_eq!(
             redact_url_for_log("https://noetl.example:443/api"),
-            "https://noetl.example/api"
+            "https://noetl.example/***"
         );
-    }
-
-    #[test]
-    fn redact_url_for_log_keeps_ipv6_host_and_port() {
         assert_eq!(
             redact_url_for_log("http://[2001:db8::1]:8082/health"),
-            "http://[2001:db8::1]:8082/health"
+            "http://[2001:db8::1]:8082/***"
         );
-        assert_eq!(
-            redact_url_for_log("http://[::1]:9090/metrics"),
-            "http://[::1]:9090/metrics"
-        );
-        let with_secret =
-            redact_url_for_log("http://alice:s3cret@[2001:db8::1]:8082/health?token=s3cret#frag");
-        assert_eq!(with_secret, "http://***@[2001:db8::1]:8082/health");
-        assert!(with_secret.contains("[2001:db8::1]:8082"));
-        assert!(!with_secret.contains("s3cret"));
-        assert!(!with_secret.contains("alice"));
-        assert!(!with_secret.contains("token"));
+        let query = redact_url_for_log("http://noetl.example:8082/?access_token=s3cret#frag");
+        assert_eq!(query, "http://noetl.example:8082/***");
+        assert_secrets_absent(&query, &["s3cret", "access_token", "frag"]);
     }
 
     #[test]
     fn redact_url_for_log_garbage_is_not_the_raw_string() {
-        // Parse failures, and cannot-be-a-base values whose "path" would
-        // otherwise be the secret (`user:s3cret@host` is scheme `user`).
         let samples = [
             "",
             "   ",
@@ -988,113 +927,50 @@ mod tests {
         ];
         for raw in samples {
             let out = redact_url_for_log(raw);
-            assert_eq!(out, UNPARSEABLE_URL, "input produced {out}");
-            assert!(!out.contains("s3cret"));
-            assert_ne!(out, raw);
+            assert_eq!(out, UNPARSEABLE_URL);
+            assert_secrets_absent(&out, &["s3cret", "token=t", "missing-scheme"]);
         }
     }
 
     #[test]
-    fn redact_url_for_log_slash_in_the_password_does_not_land_in_the_path() {
-        let out = redact_url_for_log("http://admin:1234/xyz@noetl.example/api");
-        assert_eq!(out, "http://***@noetl.example/api");
-        assert!(!out.contains("1234"));
-        assert!(!out.contains("xyz"));
-        assert!(!out.contains("admin"));
-    }
-
-    #[test]
-    fn at_in_the_path_is_not_a_userinfo_boundary() {
-        let raw = "https://mcp.example/session/@s3cret/mcp";
-        let out = redact_url_for_log(raw);
-        assert!(out.starts_with("https://mcp.example/"), "{out}");
-        assert!(
-            !out.contains("://s3cret") && !out.contains("://***@s3cret"),
-            "{out}"
-        );
-        let mcp = redact_mcp_endpoint_for_log(raw);
-        assert_eq!(mcp, "https://mcp.example/***");
-        assert!(!mcp.contains("s3cret"));
-    }
-
-    #[test]
-    fn slash_in_the_password_and_at_in_the_path_fail_closed() {
-        let raw = "http://admin:1234/xyz@noetl.example/session/@s3cret/mcp";
-        for out in [redact_url_for_log(raw), redact_mcp_endpoint_for_log(raw)] {
-            assert_eq!(out, "http://***");
-            assert!(!out.contains("s3cret"));
-            assert!(!out.contains("xyz"));
-            assert!(!out.contains("1234"));
-            assert!(!out.contains("noetl.example"));
-        }
-    }
-
-    #[test]
-    fn scrub_urls_in_text_keeps_ipv6_and_a_comma_in_the_password() {
+    fn scrub_urls_in_text_covers_the_review_cases() {
         let ipv6 = scrub_urls_in_text("dial http://[::1]:8082/x?token=t now");
-        assert_eq!(ipv6, "dial http://[::1]:8082/x now");
-        assert!(!ipv6.contains("token=t"));
+        assert_eq!(ipv6, "dial http://[::1]:8082/*** now");
+        assert_secrets_absent(&ipv6, &["token=t"]);
 
         let comma = scrub_urls_in_text("postgres://u:p,ss@db/x");
-        assert_eq!(comma, "postgres://***@db/x");
-        assert!(!comma.contains("p,ss") && !comma.contains(",ss"));
-    }
+        assert_eq!(comma, "postgres://***");
+        assert_secrets_absent(&comma, &["p,ss", "ss@", "u:"]);
 
-    #[test]
-    fn scrub_urls_in_text_stops_at_a_matching_wrapper_and_keeps_the_rest() {
-        let paren = scrub_urls_in_text("err (http://user:s3cret@h.example/x?token=t): later");
-        assert_eq!(paren, "err (http://***@h.example/x): later");
-        assert!(!paren.contains("s3cret") && !paren.contains("token=t"));
+        let glued = scrub_urls_in_text("http://a/x,http://u:secret@b/y");
+        assert_eq!(glued, "http://a/***http://***");
+        assert_secrets_absent(&glued, &["secret", "u:"]);
 
-        let quoted = scrub_urls_in_text("got \"https://u:s3cret@h.example/a?token=t\" ok");
-        assert_eq!(quoted, "got \"https://***@h.example/a\" ok");
-        assert!(!quoted.contains("s3cret") && !quoted.contains("token=t"));
-    }
+        let paren = scrub_urls_in_text("err (http://u:12)x@h/) next");
+        assert_eq!(paren, "err (http://***) next");
+        assert_secrets_absent(&paren, &["12", "x@h"]);
 
-    #[test]
-    fn scrub_urls_in_text_redacts_every_url_and_leaves_prose_alone() {
-        let line = scrub_urls_in_text("http://[::1]:9/x?token=t postgres://u:p,ss@db/y");
-        assert_eq!(line, "http://[::1]:9/x postgres://***@db/y");
-        assert!(!line.contains("token=t") && !line.contains("p,ss"));
+        let quoted = scrub_urls_in_text("err 'http://u:12)x@h/' next");
+        assert_eq!(quoted, "err 'http://***' next");
+        assert_secrets_absent(&quoted, &["12", "x@h"]);
+
+        let nbsp = scrub_urls_in_text("left\u{00A0}http://u:secret@b/y\u{00A0}right");
+        assert_eq!(nbsp, "left\u{00A0}http://***\u{00A0}right");
+        assert_secrets_absent(&nbsp, &["secret", "u:"]);
+
+        let nats = scrub_urls_in_text("nats://h1,nats://u:p@h2");
+        assert_secrets_absent(&nats, &["u:p", "p@", ":p"]);
+        assert!(nats.contains("nats://***"), "{nats}");
 
         let prose = "no url here, just words.";
         assert_eq!(scrub_urls_in_text(prose), prose);
 
-        // A token that does not parse is consumed through the next whitespace,
-        // so the tail after an early `]` cannot survive.
-        let broken = scrub_urls_in_text("bad http://%%%?token=t next");
-        assert_eq!(broken, format!("bad {UNPARSEABLE_URL} next"));
-        assert!(!broken.contains("token=t"));
-    }
-
-    #[test]
-    fn redact_url_for_log_percent_encoded_userinfo() {
-        let out = redact_url_for_log("http://alice:s%33cret@noetl.example:8082/api");
-        assert_eq!(out, "http://***@noetl.example:8082/api");
-        assert!(!out.contains("s%33cret"));
-        assert!(!out.contains("alice"));
-        let encoded_slash = redact_url_for_log("http://admin:1234%2Fxyz@noetl.example/api");
-        assert_eq!(encoded_slash, "http://***@noetl.example/api");
-        assert!(!encoded_slash.contains("1234"));
-        assert!(!encoded_slash.contains("%2F"));
-    }
-
-    #[test]
-    fn redact_url_for_log_scheme_less_is_unparseable() {
-        let out = redact_url_for_log("user:s3cret@noetl.example/api");
-        assert_eq!(out, UNPARSEABLE_URL);
-        assert!(!out.contains("s3cret"));
-        assert!(!out.contains("noetl.example"));
-    }
-
-    #[test]
-    fn redact_url_for_log_empty_user_password_only() {
-        let nats = redact_url_for_log("nats://:s3cret@nats.example:4222");
-        assert_eq!(nats, "nats://***@nats.example:4222");
-        assert!(!nats.contains("s3cret"));
-        let http = redact_url_for_log("http://:s3cret@noetl.example:8082/api");
-        assert_eq!(http, "http://***@noetl.example:8082/api");
-        assert!(!http.contains("s3cret"));
+        let utf8 = scrub_urls_in_text("pré http://u:s3cret@h.example/z après");
+        assert_eq!(utf8, "pré http://*** après");
+        assert_secrets_absent(&utf8, &["s3cret", "h.example"]);
+        let beside = scrub_urls_in_text("éhttp://u:s3cret@h/z");
+        assert_eq!(beside, "éhttp://***");
+        assert_secrets_absent(&beside, &["s3cret"]);
     }
 
     #[test]
