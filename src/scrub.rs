@@ -585,13 +585,18 @@ fn push_scrubbed_chain(
 ///      after `_` / `.` / `-`, or as the ending of an uppercase key
 ///      (`PGPASS`).  A following capital counts only when the keyword ends
 ///      in a lowercase letter (`SecretAccessKey`, not `TOKENIZER`).  The
-///      separator is `:` or `=`.  A quoted value, including one with `\"`
-///      inside, is redacted inside the quotes.  A plain `\"` closes the
-///      value when no later unescaped quote is on the line, so
-///      `password="C:\dir\" user=bob` keeps the tail.  A bare value is one
-///      repetition of `[REDACTED]`, of `=` or `:` plus a quoted segment,
-///      or of a single character.  It may contain `\` and stops at
-///      whitespace, `&`, `;`, `,`, a quote, or `} ) ]`.  All-digit values
+///      separator is `:` or `=`.  Quoted values are read by one forward
+///      scan.  A quote after an odd run of backslashes closes the value
+///      when another assignment follows or the quote ends the token
+///      (`password="C:\dir\" password="..."` redacts both, and
+///      `password="C:\dir\" user=bob` keeps the tail).  A glued
+///      unterminated `\"tail` is part of the value through the end of the
+///      line.  A bare value is one repetition of `[REDACTED]`, of `=` or
+///      `:` plus a quoted segment, or of a single character.  It may
+///      contain `\` and stops at whitespace, `&`, `;`, `,`, a quote, or
+///      `} ) ]`.  `Bearer` / `Basic` leave a keyword assignment
+///      (`password=`, `secret=`, `token=`) unchanged so this pass redacts
+///      it.  All-digit values
 ///      are kept only when the keyword does not end the key
 ///      (`token_limit=4096`).  Keys ending in `_name` / `_type` / `_ref`
 ///      (and the camelCase `Name` / `Type` / `Ref`) stay.  A skipped match
@@ -747,7 +752,10 @@ struct SecretPatterns {
     pem: regex::Regex,
     jwt: regex::Regex,
     vendor: regex::Regex,
+    /// Longest prefix first. Built once so `redact_vendor` does not sort.
+    vendor_specs: Vec<&'static VendorSpec>,
     bearer: regex::Regex,
+    /// Key and separator only. The value is read by [`scan_assignment_value`].
     assignment: regex::Regex,
     authorization: regex::Regex,
 }
@@ -763,9 +771,9 @@ const HEADER_KEY: &str = r"(?:proxy-)?authorization|set-cookie|x-auth-token|cook
 const KEYWORD_RE: &str = r"(?i)private[-_]?key|access[-_]?key|api[-_]?key|passw(?:or)?d|oldpwd|credentials?|passphrase|secret|token|pwd|pass";
 
 static SECRET_PATTERNS: std::sync::LazyLock<SecretPatterns> = std::sync::LazyLock::new(|| {
-    let mut specs: Vec<&VendorSpec> = VENDOR_SPECS.iter().collect();
-    specs.sort_by_key(|spec| std::cmp::Reverse(spec.prefix.len()));
-    let alts = specs
+    let mut vendor_specs: Vec<&VendorSpec> = VENDOR_SPECS.iter().collect();
+    vendor_specs.sort_by_key(|spec| std::cmp::Reverse(spec.prefix.len()));
+    let alts = vendor_specs
         .iter()
         .map(|spec| regex::escape(spec.prefix))
         .collect::<Vec<_>>()
@@ -780,28 +788,10 @@ static SECRET_PATTERNS: std::sync::LazyLock<SecretPatterns> = std::sync::LazyLoc
         r#"(?:(?P<kq1>\\?["'])(?P<key_q>{key})(?P<kq2>\\?["'])|(?P<key_bare>{key}))"#,
         key = ASSIGNMENT_KEY,
     );
-    // Escaped delimiters (`\"...\"`) close on the next `\"`. A plain quote
-    // keeps `\"` inside when a later unescaped quote closes it. Otherwise
-    // `\"` is the closer, and a trailing `\` at end of line stays in the
-    // value so an unclosed quote still redacts. `val_bare` is one
-    // repetition: the `[REDACTED]` unit, then `=` or `:` plus one of those
-    // quoted segments, then a single character. The marker is not only
-    // special at the start, and a nested `key="..."` stays inside the value.
-    let dq_esc = r#"(?:\\"(?:[^"\\\n]|\\[^"\n])*\\?(?:\\"|$))"#;
-    let dq_plain = r#"(?:"(?:(?:[^"\\\n]|\\.)*"|(?:[^"\\\n]|\\[^"\n])*\\?(?:\\"|$)))"#;
-    let sq_esc = r#"(?:\\'(?:[^'\\\n]|\\[^'\n])*\\?(?:\\'|$))"#;
-    let sq_plain = r#"(?:'(?:(?:[^'\\\n]|\\.)*'|(?:[^'\\\n]|\\[^'\n])*\\?(?:\\'|$)))"#;
-    let dq_esc_cap = r#"(?P<vq1>\\")(?P<val_dq>(?:[^"\\\n]|\\[^"\n])*\\?)(?P<vq2>\\"|$)"#;
-    let dq_plain_cap = r#"(?P<vq1p>")(?:(?P<val_dqp>(?:[^"\\\n]|\\.)*)(?P<vq2p>")|(?P<val_dqo>(?:[^"\\\n]|\\[^"\n])*\\?)(?P<vq2o>\\"|$))"#;
-    let sq_esc_cap = r#"(?P<sq1>\\')(?P<val_sq>(?:[^'\\\n]|\\[^'\n])*\\?)(?P<sq2>\\'|$)"#;
-    let sq_plain_cap = r#"(?P<sq1p>')(?:(?P<val_sqp>(?:[^'\\\n]|\\.)*)(?P<sq2p>')|(?P<val_sqo>(?:[^'\\\n]|\\[^'\n])*\\?)(?P<sq2o>\\'|$))"#;
-    let bare_chars = r#"(?:\\[^"' \t\n&;,)}\]]|[^ \t\n&;,"')}\]\\])"#;
-    let quoted_value = format!(
-        "(?:{dq_esc_cap}|{dq_plain_cap}|{sq_esc_cap}|{sq_plain_cap}|(?P<val_bare>(?:\\[REDACTED\\]|[=:](?:{dq_esc}|{dq_plain}|{sq_esc}|{sq_plain})|{bare_chars})+))"
-    );
-    let assignment = format!(
-        r"(?im)(?P<prefix>^|[^A-Za-z0-9]){quoted_key}(?P<sep>[ \t]*[:=][ \t]*){quoted_value}"
-    );
+    // The value after the separator is scanned in `scan_assignment_value`,
+    // not matched here, so an odd trailing backslash cannot swallow the
+    // next assignment on the line.
+    let assignment = format!(r"(?im){quoted_key}(?P<sep>[ \t]*[:=][ \t]*)");
     let header_key = format!(
         r#"(?:(?P<hkq1>\\?["'])(?P<hkey_q>{key})(?P<hkq2>\\?["'])|(?P<hkey_bare>{key}))"#,
         key = HEADER_KEY,
@@ -819,6 +809,7 @@ static SECRET_PATTERNS: std::sync::LazyLock<SecretPatterns> = std::sync::LazyLoc
         jwt: regex::Regex::new(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
             .expect("jwt secret pattern"),
         vendor,
+        vendor_specs,
         bearer: regex::Regex::new(
             r"(?i)\b(?P<scheme>bearer|basic)[ \t]+(?P<tok>[A-Za-z0-9\-._~+/]{8,}=*)",
         )
@@ -834,7 +825,7 @@ fn apply_secret_patterns(text: &str) -> String {
     let text = patterns.jwt.replace_all(&text, REDACTED);
     let text = patterns.vendor.replace_all(&text, redact_vendor);
     let text = patterns.bearer.replace_all(&text, redact_bearer);
-    let text = patterns.assignment.replace_all(&text, redact_assignment);
+    let text = scrub_assignments(&text);
     patterns
         .authorization
         .replace_all(&text, redact_authorization)
@@ -861,9 +852,7 @@ fn credential_token(token: &str) -> bool {
 fn redact_vendor(caps: &regex::Captures<'_>) -> String {
     let bdy = cap(caps, "bdy").unwrap_or("");
     let tok = cap(caps, "tok").unwrap_or("");
-    let mut specs: Vec<&VendorSpec> = VENDOR_SPECS.iter().collect();
-    specs.sort_by_key(|spec| std::cmp::Reverse(spec.prefix.len()));
-    for spec in specs {
+    for spec in &SECRET_PATTERNS.vendor_specs {
         let Some(rest) = tok.strip_prefix(spec.prefix) else {
             continue;
         };
@@ -938,10 +927,29 @@ fn quote_was_present(token: Option<&str>) -> &str {
     }
 }
 
+/// `password=`, `secret=`, `token=`, and the other assignment keywords.
+/// The bearer/basic token class stops at `=`, so the match is the key plus
+/// that separator. Leaving it unchanged lets the assignment pass redact the
+/// value (`Bearer password="..."` must not hide the password).
+fn token_is_keyword_assignment(token: &str) -> bool {
+    let Some(key) = token.strip_suffix('=') else {
+        return false;
+    };
+    if key.is_empty() || key.contains('=') {
+        return false;
+    }
+    let place = keyword_place(key);
+    place.ok && place.ends
+}
+
 fn redact_bearer(caps: &regex::Captures<'_>) -> String {
     let Some(token) = cap(caps, "tok") else {
         return full_match(caps);
     };
+    // Unchanged-match guard: a keyword assignment is not a bearer token.
+    if token_is_keyword_assignment(token) {
+        return full_match(caps);
+    }
     if !credential_token(token) {
         return full_match(caps);
     }
@@ -1021,48 +1029,208 @@ fn key_is_metadata_suffix(key: &str) -> bool {
     })
 }
 
-fn redact_assignment(caps: &regex::Captures<'_>) -> String {
-    let Some(key) = cap(caps, "key_q").or_else(|| cap(caps, "key_bare")) else {
-        return full_match(caps);
-    };
-    let sep = cap(caps, "sep").unwrap_or("");
-    let (value, open_q, close_q) = if cap(caps, "val_dq").is_some()
-        || cap(caps, "val_dqp").is_some()
-        || cap(caps, "val_dqo").is_some()
+struct Scanned<'a> {
+    inner: &'a str,
+    open_q: &'a str,
+    close_q: &'a str,
+    consumed: usize,
+}
+
+fn next_char(s: &str, i: usize) -> usize {
+    s[i..]
+        .chars()
+        .next()
+        .map(|ch| i + ch.len_utf8())
+        .unwrap_or(s.len())
+}
+
+fn backslash_run(bytes: &[u8], quote_at: usize) -> usize {
+    let mut count = 0;
+    let mut j = quote_at;
+    while j > 0 && bytes[j - 1] == b'\\' {
+        count += 1;
+        j -= 1;
+    }
+    count
+}
+
+/// The text after an odd `\"` starts another credential assignment, allowing
+/// leading spaces or tabs (`password="C:\dir\" password="next"`).
+fn assignment_starts_at(s: &str) -> bool {
+    let s = s.trim_start_matches([' ', '\t']);
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-'))
     {
-        (
-            cap(caps, "val_dq")
-                .or_else(|| cap(caps, "val_dqp"))
-                .or_else(|| cap(caps, "val_dqo"))
-                .unwrap_or(""),
-            quote_was_present(cap(caps, "vq1").or_else(|| cap(caps, "vq1p"))),
-            quote_was_present(
-                cap(caps, "vq2")
-                    .or_else(|| cap(caps, "vq2p"))
-                    .or_else(|| cap(caps, "vq2o")),
-            ),
-        )
-    } else if cap(caps, "val_sq").is_some()
-        || cap(caps, "val_sqp").is_some()
-        || cap(caps, "val_sqo").is_some()
-    {
-        (
-            cap(caps, "val_sq")
-                .or_else(|| cap(caps, "val_sqp"))
-                .or_else(|| cap(caps, "val_sqo"))
-                .unwrap_or(""),
-            quote_was_present(cap(caps, "sq1").or_else(|| cap(caps, "sq1p"))),
-            quote_was_present(
-                cap(caps, "sq2")
-                    .or_else(|| cap(caps, "sq2p"))
-                    .or_else(|| cap(caps, "sq2o")),
-            ),
-        )
-    } else if let Some(value) = cap(caps, "val_bare") {
-        (value, "", "")
-    } else {
-        return full_match(caps);
-    };
+        i += 1;
+    }
+    if i == 0 {
+        return false;
+    }
+    let rest = s[i..].trim_start_matches([' ', '\t']);
+    if !rest.starts_with(['=', ':']) {
+        return false;
+    }
+    let place = keyword_place(&s[..i]);
+    place.ok && place.ends
+}
+
+/// An odd-backslash quote ends the value when the next assignment would
+/// otherwise be swallowed, or when the quote already ends the token.
+fn closes_odd_quote(after: &str) -> bool {
+    if assignment_starts_at(after) {
+        return true;
+    }
+    matches!(
+        after.as_bytes().first(),
+        None | Some(b' ' | b'\t' | b'\n' | b'&' | b';' | b',' | b')' | b'}' | b']')
+    )
+}
+
+fn scanned<'a>(
+    s: &'a str,
+    inner_start: usize,
+    inner_end: usize,
+    close_start: usize,
+    close_end: usize,
+) -> Scanned<'a> {
+    Scanned {
+        inner: &s[inner_start..inner_end],
+        open_q: &s[..inner_start],
+        close_q: &s[close_start..close_end],
+        consumed: close_end,
+    }
+}
+
+/// `\"...\"` or `\'...\'`. A trailing `\` at end of line stays in the value.
+fn scan_escaped_quoted(s: &str) -> Option<Scanned<'_>> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'\\' || (bytes[1] != b'"' && bytes[1] != b'\'') {
+        return None;
+    }
+    let quote = bytes[1];
+    let mut i = 2;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            break;
+        }
+        if bytes[i] == b'\\' {
+            if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                return Some(scanned(s, 2, i, i, i + 2));
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            break;
+        }
+        i = next_char(s, i);
+    }
+    Some(scanned(s, 2, i, i, i))
+}
+
+/// One forward pass over `"..."` or `'...'`.
+///
+/// A quote after an even number of backslashes closes the value. A quote
+/// after an odd number closes when another assignment follows or the quote
+/// ends the token (`password="C:\dir\" user=bob` keeps the tail). A glued
+/// `\"tail` with no closer is part of the value through the end of the line,
+/// so the tail is redacted instead of being left behind.
+fn scan_plain_quoted(s: &str) -> Option<Scanned<'_>> {
+    let bytes = s.as_bytes();
+    let quote = *bytes.first()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            break;
+        }
+        if bytes[i] != quote {
+            i = next_char(s, i);
+            continue;
+        }
+        if backslash_run(bytes, i).is_multiple_of(2) {
+            return Some(scanned(s, 1, i, i, i + 1));
+        }
+        let after = &s[i + 1..];
+        if closes_odd_quote(after) {
+            return Some(scanned(s, 1, i - 1, i - 1, i + 1));
+        }
+        i += 1;
+    }
+    Some(scanned(s, 1, i, i, i))
+}
+
+fn scan_quoted_piece(s: &str) -> Option<Scanned<'_>> {
+    scan_escaped_quoted(s).or_else(|| scan_plain_quoted(s))
+}
+
+fn bare_follower_ok(byte: u8) -> bool {
+    !matches!(
+        byte,
+        b'"' | b'\'' | b' ' | b'\t' | b'\n' | b'&' | b';' | b',' | b')' | b'}' | b']'
+    )
+}
+
+fn bare_single_ok(byte: u8) -> bool {
+    byte != b'\\' && bare_follower_ok(byte)
+}
+
+/// `[REDACTED]`, then `=` or `:` plus a quoted segment, then one character.
+/// `\` stays outside the value when it escapes a quote.
+fn scan_bare_value(s: &str) -> Scanned<'_> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if s[i..].starts_with(REDACTED) {
+            i += REDACTED.len();
+            continue;
+        }
+        if bytes[i] == b'=' || bytes[i] == b':' {
+            if let Some(quoted) = scan_quoted_piece(&s[i + 1..]) {
+                i += 1 + quoted.consumed;
+                continue;
+            }
+        }
+        if bytes[i] == b'\\' {
+            let next = i + 1;
+            if next < bytes.len() && bare_follower_ok(bytes[next]) {
+                i = next_char(s, next);
+                continue;
+            }
+            break;
+        }
+        if bare_single_ok(bytes[i]) {
+            i = next_char(s, i);
+            continue;
+        }
+        break;
+    }
+    Scanned {
+        inner: &s[..i],
+        open_q: "",
+        close_q: "",
+        consumed: i,
+    }
+}
+
+fn scan_assignment_value(s: &str) -> Scanned<'_> {
+    scan_quoted_piece(s).unwrap_or_else(|| scan_bare_value(s))
+}
+
+fn render_assignment(
+    kq1: &str,
+    key: &str,
+    kq2: &str,
+    sep: &str,
+    open_q: &str,
+    value: &str,
+    close_q: &str,
+) -> String {
     let place = keyword_place(key);
     let bare = open_q.is_empty();
     let runner_pass = key == "PASS" && sep.contains(':');
@@ -1078,15 +1246,73 @@ fn redact_assignment(caps: &regex::Captures<'_>) -> String {
         || key_is_metadata_suffix(key)
         || bare_token_colon
         || pwd_path;
-    let prefix = cap(caps, "prefix").unwrap_or("");
-    let kq1 = quote_was_present(cap(caps, "kq1"));
-    let kq2 = quote_was_present(cap(caps, "kq2"));
     let rendered = if skip {
         scrub_nested_assignments(value)
     } else {
         std::borrow::Cow::Borrowed(REDACTED)
     };
-    format!("{prefix}{kq1}{key}{kq2}{sep}{open_q}{rendered}{close_q}")
+    format!("{kq1}{key}{kq2}{sep}{open_q}{rendered}{close_q}")
+}
+
+/// Find each assignment key and read its value in one forward pass.
+fn scrub_assignments(text: &str) -> std::borrow::Cow<'_, str> {
+    let re = &SECRET_PATTERNS.assignment;
+    let mut out = String::new();
+    let mut cursor = 0;
+    let mut changed = false;
+    while cursor < text.len() {
+        let Some(caps) = re.captures_at(text, cursor) else {
+            break;
+        };
+        let Some(matched) = caps.get(0) else {
+            break;
+        };
+        if matched.end() <= cursor {
+            let step = text[cursor..]
+                .chars()
+                .next()
+                .map(|ch| ch.len_utf8())
+                .unwrap_or(1);
+            cursor = (cursor + step).min(text.len());
+            continue;
+        }
+        if matched.start() > 0 && text.as_bytes()[matched.start() - 1].is_ascii_alphanumeric() {
+            // Inside a word (`notpassword`). The key needs a real boundary.
+            cursor = matched.start() + 1;
+            continue;
+        }
+        let Some(key) = cap(&caps, "key_q").or_else(|| cap(&caps, "key_bare")) else {
+            cursor = matched.end();
+            continue;
+        };
+        let scanned = scan_assignment_value(&text[matched.end()..]);
+        let end = matched.end() + scanned.consumed;
+        let sep = cap(&caps, "sep").unwrap_or("");
+        let kq1 = quote_was_present(cap(&caps, "kq1"));
+        let kq2 = quote_was_present(cap(&caps, "kq2"));
+        // The boundary before the key stays in the gap copied above.
+        let rendered = render_assignment(
+            kq1,
+            key,
+            kq2,
+            sep,
+            scanned.open_q,
+            scanned.inner,
+            scanned.close_q,
+        );
+        let original = &text[matched.start()..end];
+        if rendered != original {
+            changed = true;
+        }
+        out.push_str(&text[cursor..matched.start()]);
+        out.push_str(&rendered);
+        cursor = end;
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[cursor..]);
+    std::borrow::Cow::Owned(out)
 }
 
 /// One extra pass over a skipped value, bounded so a chain of skipped keys
@@ -1105,15 +1331,13 @@ fn scrub_nested_assignments(value: &str) -> std::borrow::Cow<'_, str> {
     if value.is_empty() {
         return std::borrow::Cow::Borrowed(value);
     }
-    // Nine skipped keys still reach an inner assignment (`secret_name: ` × 9).
+    // Nine skipped keys still reach an inner assignment.
     if DEPTH.with(|cell| cell.get()) >= 9 {
         return std::borrow::Cow::Borrowed(value);
     }
     DEPTH.with(|cell| cell.set(cell.get() + 1));
     let _guard = DepthGuard;
-    SECRET_PATTERNS
-        .assignment
-        .replace_all(value, redact_assignment)
+    scrub_assignments(value)
 }
 
 fn scheme_is_known(scheme: &str) -> bool {
@@ -1175,6 +1399,11 @@ fn redact_authorization(caps: &regex::Captures<'_>) -> String {
     }
     if let Some(token) = cap(caps, "scheme_tok") {
         let scheme = cap(caps, "scheme").unwrap_or("");
+        // Same unchanged-match guard as `redact_bearer`: `password=` is an
+        // assignment, not the scheme token.
+        if token_is_keyword_assignment(token) {
+            return full_match(caps);
+        }
         if !scheme_is_known(scheme) && !credential_token(token) {
             return full_match(caps);
         }
@@ -2623,6 +2852,10 @@ mod tests {
             "credentials: password=\"hunter2\"".to_string(),
             format!("credentials=user:{ghp}"),
             "password=\"C:\\dir\\\" user=bob".to_string(),
+            "password=\"C:\\dir\\\" password=\\\"hunter2secret\\\"".to_string(),
+            "password=\"hunter2\\\"tail".to_string(),
+            "token_type: Bearer password=\\\"hunter2secret\\\"".to_string(),
+            "auth: Basic password=hunter2secret".to_string(),
         ];
         for sample in samples {
             let once = scrub_secrets_in_text(&sample, &[]).into_owned();
@@ -2835,5 +3068,72 @@ mod tests {
         ] {
             assert_eq!(scrub_secrets_in_text(sample, &[]).as_ref(), sample);
         }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_the_password_after_an_odd_backslash() {
+        let cases = [
+            (
+                "password=\"C:\\dir\\\" password=\\\"hunter2secret\\\"",
+                "password=\"[REDACTED]\\\" password=\\\"[REDACTED]\\\"",
+            ),
+            (
+                "password=\"C:\\dir\\\\\\\" password=\\\"hunter2secret\\\"",
+                "password=\"[REDACTED]\\\" password=\\\"[REDACTED]\\\"",
+            ),
+            (
+                "password=\"a\\\"password=\"hunter2secret\"",
+                "password=\"[REDACTED]\\\"password=\"[REDACTED]\"",
+            ),
+            ("password=\"hunter2\\\"tail", "password=\"[REDACTED]"),
+            ("password=\"hunter2\\\"tail more", "password=\"[REDACTED]"),
+            (
+                "token_type: Bearer password=\\\"hunter2secret\\\"",
+                "token_type: Bearer password=\\\"[REDACTED]\\\"",
+            ),
+            (
+                "auth: Basic password=hunter2secret",
+                "auth: Basic password=[REDACTED]",
+            ),
+            (
+                "auth: Basic secret=hunter2secret",
+                "auth: Basic secret=[REDACTED]",
+            ),
+            (
+                "token_type: Bearer token=hunter2secret",
+                "token_type: Bearer token=[REDACTED]",
+            ),
+        ];
+        for (raw, expect) in cases {
+            let once = scrub_secrets_in_text(raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+        for n in 1..=9 {
+            let mut raw = "password=\"hunter2secret\"".to_string();
+            for _ in 0..n {
+                raw = format!("secret_name:{raw}");
+            }
+            let out = scrub_secrets_in_text(&raw, &[]);
+            assert!(
+                !out.contains("hunter2secret"),
+                "{n} glued secret_name wrappers leaked: {out}"
+            );
+        }
+        let unit = "password=\"a\\\"";
+        let copies = 12_000;
+        let blob = unit.repeat(copies);
+        assert!(blob.len() >= 150_000);
+        let started = std::time::Instant::now();
+        let out = scrub_secrets_in_text(&blob, &[]);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "glued quote chain took {elapsed:?} for {} bytes",
+            blob.len()
+        );
+        assert!(!out.contains("=\"a"));
+        assert_eq!(out.matches(REDACTED).count(), copies);
+        assert_eq!(scrub_secrets_in_text(&out, &[]).as_ref(), out.as_ref());
     }
 }
