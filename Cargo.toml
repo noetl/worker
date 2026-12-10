@@ -446,6 +446,9 @@ anyhow = "1.0"
 
 # Regex
 regex = "1.10"
+# Same 1.1.5 already pulled in by `regex`. Direct so known-secret
+# replacement can scan every value in one overlapping pass.
+aho-corasick = "1.1.5"
 
 # Secrets Wallet Phase 5c (noetl/ai-meta#61) — worker-side sealed credential
 # delivery.  Long-lived X25519 StaticSecret registered as the recipient

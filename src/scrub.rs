@@ -160,22 +160,34 @@ pub fn is_sensitive_key(key: &str) -> bool {
 /// shorter ones they contain (`sk-ant-` before `sk-`) so a scan that
 /// tries them in order does not stop on the short form.
 const VENDOR_PREFIXES: &[&str] = &[
+    "github_pat_",
     "sk-ant-",
+    "sk_live_",
+    "rk_live_",
     "sk-",
     "AIza",
     "ya29.",
+    "glpat-",
+    "xapp-",
     "ghp_",
     "ghs_",
     "gho_",
     "ghu_",
     "ghr_",
-    "github_pat_",
     "xoxb-",
     "xoxa-",
     "xoxp-",
     "xoxr-",
     "xoxs-",
+    "AKIA",
+    "ASIA",
+    "hf_",
+    "npm_",
 ];
+
+fn is_vendor_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
 
 /// Return `true` if the string content matches a known-secret pattern
 /// regardless of where it lives in the JSON tree.  Catches credentials
@@ -232,14 +244,11 @@ pub fn looks_like_secret_value(s: &str) -> bool {
         let mut search_from = 0;
         while let Some(rel) = s[search_from..].find(prefix) {
             let abs = search_from + rel;
-            // Require the prefix to be at the start of the string
-            // OR preceded by a separator — guards against the
-            // sub-prefix landing inside a longer harmless token.
-            let at_boundary = abs == 0
-                || matches!(
-                    s.as_bytes()[abs - 1],
-                    b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b':' | b'=' | b','
-                );
+            // The prefix is at the start, or the previous byte is not an
+            // identifier character. `(`, `[`, `/`, `{`, `<`, `` ` `` and
+            // `;` are boundaries. `notsk-ant-…` is not: `t` is.
+            let prev = abs.checked_sub(1).map(|i| s.as_bytes()[i]);
+            let at_boundary = prev.is_none_or(|b| !is_vendor_ident_byte(b));
             if at_boundary {
                 let after = &s[abs + prefix.len()..];
                 // Take the contiguous run of token-y chars after
@@ -417,7 +426,8 @@ pub fn error_chain_for_log(err: &(dyn std::error::Error + 'static)) -> String {
 }
 
 /// [`error_chain_for_log`] plus exact replacement of `known` secret values
-/// (length at least 8, longest first) before the URL and pattern passes.
+/// (length at least 8). URLs are scrubbed first, then known values, then
+/// patterns, so a known URL cannot leave a `?sig=` query behind.
 pub fn error_chain_for_log_with(err: &(dyn std::error::Error + 'static), known: &[&str]) -> String {
     let mut parts = Vec::new();
     push_scrubbed_chain(err, known, &mut parts, 0);
@@ -435,7 +445,7 @@ fn push_scrubbed_chain(
     }
     // Reqwest's `Display` appends ` for url (...)`.  Strip that span the
     // same way [`error_chain`] does, then let [`scrub_secrets_in_text`]
-    // apply known values, any URL still left, and embedded patterns.
+    // scrub any URL still left, known values, and embedded patterns.
     let shown = if let Some(re) = err.downcast_ref::<reqwest::Error>() {
         display_reqwest_without_url(re)
     } else {
@@ -451,37 +461,68 @@ fn push_scrubbed_chain(
 ///
 /// Order, each pass linear:
 ///
-/// 1. Exact `known` values of at least 8 bytes, longest first, become
-///    [`REDACTED`].  A shorter string is ignored so an execution id fragment
-///    is not a credential.  A value that is itself a substring of
-///    [`REDACTED`] is ignored so the marker is not rewritten.
-/// 2. [`scrub_urls_in_text`].
+/// 1. [`scrub_urls_in_text`].  This runs before known values so a known URL
+///    that is only a prefix of a longer URL cannot leave `?sig=` behind.
+/// 2. Exact `known` values of at least 8 bytes.  Overlapping matches are
+///    replaced as one span, so a shorter value inside a longer one does not
+///    leave a fragment.  A shorter string is ignored.  A value that is
+///    itself a substring of [`REDACTED`] is ignored so the marker is not
+///    rewritten.
 /// 3. Embedded patterns, replacing the match rather than the whole string:
-///    - `Bearer` / `Basic` and the token that follows
-///    - `password`, `passwd`, `pwd`, `token`, `access_token`, `api_key`,
-///      `apikey`, `secret`, and `client_secret` assignments (hyphen or
-///      underscore).  The key and `=` stay; the value runs up to
-///      whitespace, `&`, `;`, `,`, or a quote.  An opening quote is kept.
-///    - an `authorization:` header value (`Bearer`/`Basic` plus token, or
-///      one token of at least 8 bytes)
+///    - `Bearer` / `Basic` and a credential token (not an English word)
+///    - an identifier containing `password` / `passwd` / `pwd` / `secret` /
+///      `token` / `api_key` / `access_key` / `private_key` / `credential` /
+///      `passphrase` at a `_` / `-` / `.` boundary, or at the start or end
+///      of the key.  The separator is `:` or `=`.  A quoted value is
+///      redacted inside the quotes.  A bare value stops at whitespace,
+///      `&`, `;`, `,`, a quote, or `} ) ]`.
+///    - `authorization`, `proxy-authorization`, `cookie`, `set-cookie`,
+///      and `x-auth-token` headers.  A scheme word stays and its credential
+///      is redacted; `digest`, `aws4-hmac-sha256`, `signature`, and `oauth`
+///      take the rest of the line (or the inside of the quotes).
 ///    - a compact JWT (`eyJ….eyJ….…`)
-///    - vendor-prefix tokens (`sk-ant-`, `sk-`, `ghp_`, `gho_`,
-///      `github_pat_`, `xoxb-` / `xoxp-` and the other prefixes
-///      [`looks_like_secret_value`] recognises, plus `AKIA`) when the
-///      prefix is at a boundary and at least 12 token characters follow
-///    - a PEM private-key block, from `BEGIN` through `END` (or through
-///      the end of the text when `END` is missing)
+///    - vendor-prefix tokens (the `VENDOR_PREFIXES` list) when the prefix is not
+///      glued to an identifier character and at least 12 token characters
+///      follow
+///    - a PEM or PGP private-key block
 ///
 /// Nothing here panics on input.  The `regex` crate's engine is linear
-/// time.  Known-value replacement is one scan per distinct value.
+/// time.  Known-value replacement is one Aho-Corasick scan.
 pub fn scrub_secrets_in_text<'a>(text: &'a str, known: &[&str]) -> std::borrow::Cow<'a, str> {
-    let with_known = replace_known_secrets(text, known);
-    let with_urls = scrub_urls_in_text(with_known.as_ref());
-    let with_patterns = apply_secret_patterns(&with_urls);
+    let with_urls = scrub_urls_in_text(text);
+    let with_known = replace_known_secrets(with_urls.as_ref(), known);
+    let with_patterns = apply_secret_patterns(with_known.as_ref());
     if with_patterns == text {
         std::borrow::Cow::Borrowed(text)
     } else {
         std::borrow::Cow::Owned(with_patterns)
+    }
+}
+
+/// Run [`scrub_secrets_in_text`] on every string in `value`.
+///
+/// Keys are left alone.  This is the free-text pass for a stored tool
+/// result.  [`scrub_in_place`] still replaces a string only when the whole
+/// value looks like a secret, or when its key is sensitive.
+pub fn scrub_text_in_place(value: &mut serde_json::Value, known: &[&str]) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for child in map.values_mut() {
+                scrub_text_in_place(child, known);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                scrub_text_in_place(item, known);
+            }
+        }
+        serde_json::Value::String(text) => {
+            let scrubbed = scrub_secrets_in_text(text, known);
+            if scrubbed.as_ref() != text {
+                *text = scrubbed.into_owned();
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
 }
 
@@ -491,19 +532,40 @@ fn replace_known_secrets<'a>(text: &'a str, known: &[&str]) -> std::borrow::Cow<
         .copied()
         .filter(|secret| secret.len() >= 8 && !REDACTED.contains(secret))
         .collect();
-    if secrets.is_empty() || !secrets.iter().any(|secret| text.contains(secret)) {
+    if secrets.is_empty() {
         return std::borrow::Cow::Borrowed(text);
     }
-    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.sort_unstable();
     secrets.dedup();
-    let mut out = std::borrow::Cow::Borrowed(text);
-    for secret in secrets {
-        if !out.as_ref().contains(secret) {
-            continue;
-        }
-        out = std::borrow::Cow::Owned(out.as_ref().replace(secret, REDACTED));
+    // Patterns are non-empty. A build failure is a bug in the filter above.
+    let ac = aho_corasick::AhoCorasick::new(&secrets).expect("known-secret automaton");
+    let mut spans: Vec<(usize, usize)> = ac
+        .find_overlapping_iter(text)
+        .map(|hit| (hit.start(), hit.end()))
+        .collect();
+    if spans.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
     }
-    out
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut() {
+            if start < last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in merged {
+        out.push_str(&text[cursor..start]);
+        out.push_str(REDACTED);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    std::borrow::Cow::Owned(out)
 }
 
 struct SecretPatterns {
@@ -515,9 +577,15 @@ struct SecretPatterns {
     authorization: regex::Regex,
 }
 
+/// Keyword inside an assignment key. Longer forms come first so `oldpwd`
+/// is not read as a bare `pwd` glued to a prefix, and `private_key` is one
+/// keyword rather than `key` alone.
+const ASSIGNMENT_KEY: &str = r"(?:[A-Za-z0-9]+[_.-])*(?:private[-_]?key|access[-_]?key|api[-_]?key|passw(?:or)?d|oldpwd|credentials?|passphrase|secret|token|pwd)(?:[_.-][A-Za-z0-9]+)*";
+
+const HEADER_KEY: &str = r"(?:proxy-)?authorization|set-cookie|x-auth-token|cookie";
+
 static SECRET_PATTERNS: std::sync::LazyLock<SecretPatterns> = std::sync::LazyLock::new(|| {
     let mut prefixes: Vec<&str> = VENDOR_PREFIXES.to_vec();
-    prefixes.push("AKIA");
     prefixes.sort_by_key(|prefix| std::cmp::Reverse(prefix.len()));
     prefixes.dedup();
     let alts = prefixes
@@ -525,30 +593,34 @@ static SECRET_PATTERNS: std::sync::LazyLock<SecretPatterns> = std::sync::LazyLoc
         .map(|prefix| regex::escape(prefix))
         .collect::<Vec<_>>()
         .join("|");
-    // The separator class is the boundary `looks_like_secret_value` uses:
-    // start of text, or whitespace / quote / colon / equals / comma.
+    // Any byte that is not an identifier character is a boundary, including
+    // `(`, `[`, `/`, `{`, `<`, backtick and `;`. `^` covers the start.
     let vendor = regex::Regex::new(&format!(
-        "(^|[\\t\\n\\r \"':=,])((?:{alts})[A-Za-z0-9_-]{{12,}})"
+        "(^|[^A-Za-z0-9_-])((?:{alts})[A-Za-z0-9_-]{{12,}})"
     ))
     .expect("vendor secret pattern");
+    let assignment = format!(
+        r#"(?im)(?P<prefix>^|[^A-Za-z0-9"'])(?:"(?P<key_dq>{key})"|'(?P<key_sq>{key})'|(?P<key_bare>{key}))(?P<sep>[ \t]*[:=][ \t]*)(?:"(?P<val_dq>(?:\\.|[^"\\\n])*)"|'(?P<val_sq>(?:\\.|[^'\n])*)'|(?P<val_bare>[^ \t\n&;,"')}}\]]+))"#,
+        key = ASSIGNMENT_KEY,
+    );
+    let authorization = format!(
+        r#"(?im)(?P<prefix>^|[^A-Za-z0-9"'])(?:"(?P<key_dq>{key})"|'(?P<key_sq>{key})'|(?P<key_bare>{key}))(?P<sep>[ \t]*[:=][ \t]*)(?:"(?P<val_dq>(?:\\.|[^"\\\n])*)"|'(?P<val_sq>(?:\\.|[^'\n])*)'|(?P<digest>digest|aws4-hmac-sha256|signature|oauth)\b[^\n]*|(?P<scheme>bearer|basic|token)[ \t]+(?P<scheme_tok>[A-Za-z0-9\-._~+/]{{8,}}=*)|(?P<val_bare>[A-Za-z0-9\-._~+/=]{{8,}}))"#,
+        key = HEADER_KEY,
+    );
     SecretPatterns {
         pem: regex::Regex::new(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)",
         )
         .expect("pem secret pattern"),
         jwt: regex::Regex::new(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
             .expect("jwt secret pattern"),
         vendor,
-        bearer: regex::Regex::new(r"(?i)(bearer|basic)[ \t]+(\S{8,})")
-            .expect("bearer secret pattern"),
-        assignment: regex::Regex::new(
-            r#"(?i)(client[-_]secret|access[-_]token|api[-_]key|apikey|password|passwd|pwd|token|secret)(\s*=\s*)("?)([^\s&;,"']+)"#,
+        bearer: regex::Regex::new(
+            r"(?i)(?P<scheme>bearer|basic)[ \t]+(?P<tok>[A-Za-z0-9\-._~+/]{8,}=*)",
         )
-        .expect("assignment secret pattern"),
-        authorization: regex::Regex::new(
-            r"(?i)(^|[^A-Za-z0-9_])(authorization)(\s*:\s*)(?:(?:bearer|basic)[ \t]+\S{8,}|\S{8,})",
-        )
-        .expect("authorization secret pattern"),
+        .expect("bearer secret pattern"),
+        assignment: regex::Regex::new(&assignment).expect("assignment secret pattern"),
+        authorization: regex::Regex::new(&authorization).expect("authorization secret pattern"),
     }
 });
 
@@ -557,12 +629,159 @@ fn apply_secret_patterns(text: &str) -> String {
     let text = patterns.pem.replace_all(text, REDACTED);
     let text = patterns.jwt.replace_all(&text, REDACTED);
     let text = patterns.vendor.replace_all(&text, "$1[REDACTED]");
-    let text = patterns.bearer.replace_all(&text, "$1 [REDACTED]");
-    let text = patterns.assignment.replace_all(&text, "$1$2$3[REDACTED]");
+    let text = patterns.bearer.replace_all(&text, redact_bearer);
+    let text = patterns.assignment.replace_all(&text, redact_assignment);
     patterns
         .authorization
-        .replace_all(&text, "$1$2$3[REDACTED]")
+        .replace_all(&text, redact_authorization)
         .into_owned()
+}
+
+fn cap<'a>(caps: &'a regex::Captures<'a>, name: &str) -> Option<&'a str> {
+    caps.name(name).map(|m| m.as_str())
+}
+
+fn full_match(caps: &regex::Captures<'_>) -> String {
+    caps.get(0)
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
+}
+
+fn credential_token(token: &str) -> bool {
+    token.len() >= 8
+        && token.bytes().any(|b| {
+            b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-' | b'.' | b'~')
+        })
+}
+
+fn redact_bearer(caps: &regex::Captures<'_>) -> String {
+    let Some(token) = cap(caps, "tok") else {
+        return full_match(caps);
+    };
+    if !credential_token(token) {
+        return full_match(caps);
+    }
+    let scheme = cap(caps, "scheme").unwrap_or("Bearer");
+    format!("{scheme} [REDACTED]")
+}
+
+fn assignment_value_is_inert(value: &str) -> bool {
+    if value.is_empty() || value == REDACTED {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    matches!(lower.as_str(), "true" | "false" | "null" | "none")
+        || value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn key_is_metadata_suffix(key: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "_expires_in",
+        "_length",
+        "_count",
+        "_name",
+        "_path",
+        "_file",
+        "_type",
+        "_uri",
+        "_url",
+        "_ttl",
+        "_ref",
+        "_len",
+    ];
+    let normalised = key.to_ascii_lowercase().replace('-', "_");
+    SUFFIXES.iter().any(|suffix| normalised.ends_with(suffix))
+}
+
+fn redact_assignment(caps: &regex::Captures<'_>) -> String {
+    let Some(key) = cap(caps, "key_dq")
+        .or_else(|| cap(caps, "key_sq"))
+        .or_else(|| cap(caps, "key_bare"))
+    else {
+        return full_match(caps);
+    };
+    let sep = cap(caps, "sep").unwrap_or("");
+    let (value, quoted) = if let Some(value) = cap(caps, "val_dq") {
+        (value, Some('"'))
+    } else if let Some(value) = cap(caps, "val_sq") {
+        (value, Some('\''))
+    } else if let Some(value) = cap(caps, "val_bare") {
+        (value, None)
+    } else {
+        return full_match(caps);
+    };
+    let bare_token_colon =
+        quoted.is_none() && key.eq_ignore_ascii_case("token") && sep.contains(':');
+    let pwd_path = {
+        let lower = key.to_ascii_lowercase();
+        (lower == "pwd" || lower == "oldpwd") && value.starts_with('/')
+    };
+    if assignment_value_is_inert(value)
+        || key_is_metadata_suffix(key)
+        || bare_token_colon
+        || pwd_path
+    {
+        return full_match(caps);
+    }
+    let prefix = cap(caps, "prefix").unwrap_or("");
+    let key_src = if cap(caps, "key_dq").is_some() {
+        format!("\"{key}\"")
+    } else if cap(caps, "key_sq").is_some() {
+        format!("'{key}'")
+    } else {
+        key.to_string()
+    };
+    let value_src = match quoted {
+        Some(quote) => format!("{quote}{REDACTED}{quote}"),
+        None => REDACTED.to_string(),
+    };
+    format!("{prefix}{key_src}{sep}{value_src}")
+}
+
+fn redact_authorization(caps: &regex::Captures<'_>) -> String {
+    let Some(key) = cap(caps, "key_dq")
+        .or_else(|| cap(caps, "key_sq"))
+        .or_else(|| cap(caps, "key_bare"))
+    else {
+        return full_match(caps);
+    };
+    let sep = cap(caps, "sep").unwrap_or("");
+    let prefix = cap(caps, "prefix").unwrap_or("");
+    let key_src = if cap(caps, "key_dq").is_some() {
+        format!("\"{key}\"")
+    } else if cap(caps, "key_sq").is_some() {
+        format!("'{key}'")
+    } else {
+        key.to_string()
+    };
+    if let Some(value) = cap(caps, "val_dq").or_else(|| cap(caps, "val_sq")) {
+        if assignment_value_is_inert(value) {
+            return full_match(caps);
+        }
+        let quote = if cap(caps, "val_dq").is_some() {
+            '"'
+        } else {
+            '\''
+        };
+        return format!("{prefix}{key_src}{sep}{quote}{REDACTED}{quote}");
+    }
+    if cap(caps, "digest").is_some() {
+        return format!("{prefix}{key_src}{sep}{REDACTED}");
+    }
+    if let Some(token) = cap(caps, "scheme_tok") {
+        if !credential_token(token) {
+            return full_match(caps);
+        }
+        let scheme = cap(caps, "scheme").unwrap_or("Bearer");
+        return format!("{prefix}{key_src}{sep}{scheme} [REDACTED]");
+    }
+    if let Some(value) = cap(caps, "val_bare") {
+        if !credential_token(value) {
+            return full_match(caps);
+        }
+        return format!("{prefix}{key_src}{sep}{REDACTED}");
+    }
+    full_match(caps)
 }
 
 /// Owned reqwest error whose `Display` and `Debug` omit the request URL.
@@ -1563,7 +1782,7 @@ mod tests {
         }
         assert!(out.contains("login password=[REDACTED]"), "{out}");
         assert!(out.contains("then Bearer [REDACTED]"), "{out}");
-        assert!(out.contains("and Authorization: [REDACTED]"), "{out}");
+        assert!(out.contains("and Authorization: Basic [REDACTED]"), "{out}");
         assert!(out.contains("plus [REDACTED]"), "{out}");
         assert!(out.contains("jwt [REDACTED]"), "{out}");
         assert!(out.contains("pem [REDACTED]"), "{out}");
@@ -1612,7 +1831,7 @@ mod tests {
             "prefix Authorization: Basic dXNlcjpwYXNzd29yZA== suffix",
             &[],
         );
-        assert_eq!(header, "prefix Authorization: [REDACTED] suffix");
+        assert_eq!(header, "prefix Authorization: Basic [REDACTED] suffix");
         let raw = scrub_secrets_in_text("prefix authorization: rawtoken12345678 suffix", &[]);
         assert_eq!(raw, "prefix authorization: [REDACTED] suffix");
     }
@@ -1756,5 +1975,175 @@ mod tests {
             "{patterns_only}"
         );
         assert!(!patterns_only.contains("hunter2"), "{patterns_only}");
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_quoted_colon_and_json_assignments() {
+        let cases = [
+            ("password='hunter2'", "password='[REDACTED]'"),
+            ("password='my secret pass'", "password='[REDACTED]'"),
+            ("password=\"abc def\"", "password=\"[REDACTED]\""),
+            (
+                "{\"password\": \"hunter2\"}",
+                "{\"password\": \"[REDACTED]\"}",
+            ),
+            (
+                "{'client_secret': 'abc123def456'}",
+                "{'client_secret': '[REDACTED]'}",
+            ),
+            (
+                "Config { password: \"hunter2\" }",
+                "Config { password: \"[REDACTED]\" }",
+            ),
+            ("password: hunter2", "password: [REDACTED]"),
+            (
+                "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI",
+                "AWS_SECRET_ACCESS_KEY=[REDACTED]",
+            ),
+            ("secret_key=abcdef123456", "secret_key=[REDACTED]"),
+            ("private_key=abcdef123456", "private_key=[REDACTED]"),
+            ("x-api-key: abcdef123456", "x-api-key: [REDACTED]"),
+        ];
+        for (raw, expect) in cases {
+            assert_eq!(scrub_secrets_in_text(raw, &[]).as_ref(), expect, "{raw}");
+        }
+        let lines = scrub_secrets_in_text("password='hunter2'\nsecret: \"other secret\"", &[]);
+        assert_eq!(lines, "password='[REDACTED]'\nsecret: \"[REDACTED]\"");
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_skips_inert_assignment_values_and_plain_words() {
+        for sample in [
+            "password=12345",
+            "password=true",
+            "password=\"\"",
+            "secret_name=hunter2",
+            "token_type=access",
+            "password_file=/tmp/secret",
+            "pwd=/tmp/hunter2",
+            "oldpwd=/home/hunter2",
+            "unexpected token: }",
+            "tokenizer=abcdef123456",
+            "secretary=abcdef123456",
+            "passwords_reset=abcdef123456",
+            "basic authentication failed badly",
+            "authorization: required",
+            "authorization failed",
+            "the bearer of bad news",
+        ] {
+            assert_eq!(
+                scrub_secrets_in_text(sample, &[]).as_ref(),
+                sample,
+                "{sample}"
+            );
+        }
+        assert_eq!(
+            scrub_secrets_in_text("pwd=hunter2", &[]).as_ref(),
+            "pwd=[REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets_in_text("Bearer abcdef123456\"}", &[]).as_ref(),
+            "Bearer [REDACTED]\"}"
+        );
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_authorization_cookie_and_digest() {
+        assert_eq!(
+            scrub_secrets_in_text("Authorization: Token abcdef123456 next", &[]).as_ref(),
+            "Authorization: Token [REDACTED] next"
+        );
+        assert_eq!(
+            scrub_secrets_in_text(
+                "Authorization: Digest username=\"bob\", response=\"abcdef123456\"",
+                &[],
+            )
+            .as_ref(),
+            "Authorization: [REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets_in_text("{\"authorization\": \"Token abcdef123456\"}", &[]).as_ref(),
+            "{\"authorization\": \"[REDACTED]\"}"
+        );
+        assert_eq!(
+            scrub_secrets_in_text("cookie: session=abcdef123456", &[]).as_ref(),
+            "cookie: [REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets_in_text("set-cookie: sid=abcdef123456; Path=/", &[]).as_ref(),
+            "set-cookie: [REDACTED]; Path=/"
+        );
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_vendor_boundary_covers_wrappers() {
+        let token = "sk-ant-1234567890abcdef";
+        for wrapped in [
+            format!("({token})"),
+            format!("[{token}]"),
+            format!("{{{token}}}"),
+            format!("<{token}>"),
+            format!("`{token}`"),
+            format!(";{token};"),
+            format!("/{token}"),
+        ] {
+            let out = scrub_secrets_in_text(&wrapped, &[]);
+            assert!(!out.contains(token), "{wrapped} -> {out}");
+            assert!(out.contains("[REDACTED]"), "{out}");
+        }
+        let ghp = "ghp_16C7e42F292c6912E7710c838347Ae178B4a";
+        let bracketed = format!("[/{ghp}]");
+        let out = scrub_secrets_in_text(&bracketed, &[]);
+        assert!(!out.contains(ghp), "{out}");
+        let glued = "notsk-ant-1234567890abcdef";
+        assert_eq!(scrub_secrets_in_text(glued, &[]).as_ref(), glued);
+        assert!(looks_like_secret_value(&format!("({token})")));
+        assert!(!looks_like_secret_value(glued));
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_pgp_and_added_vendor_prefixes() {
+        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nversion: 1\n-----END PGP PRIVATE KEY BLOCK-----";
+        let text = format!("armored {pgp} done");
+        let out = scrub_secrets_in_text(&text, &[]);
+        assert_eq!(out, "armored [REDACTED] done");
+        for token in [
+            "sk_live_1234567890abcdef",
+            "rk_live_1234567890abcdef",
+            "glpat-1234567890abcdef",
+            "xapp-1234567890abcdef",
+            "hf_1234567890abcdef",
+            "npm_1234567890abcdef",
+            "ASIAIOSFODNN7EXAMPLE",
+        ] {
+            let raw = format!("see {token} here");
+            let out = scrub_secrets_in_text(&raw, &[]);
+            assert_eq!(out, "see [REDACTED] here", "{token}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_scrubs_urls_before_known_values() {
+        let known = "https://files.example/a";
+        let out = scrub_secrets_in_text("see https://files.example/a?sig=sekret99 now", &[known]);
+        assert!(!out.contains("sekret99"), "{out}");
+        assert!(!out.contains("sig="), "{out}");
+        assert!(out.contains("https://"), "{out}");
+    }
+
+    #[test]
+    fn scrub_text_in_place_redacts_every_string() {
+        let mut value = serde_json::json!({
+            "summary": "failed password=hunter2",
+            "detail": "supersecretvalue",
+            "nested": ["keep", "password: hunter2"],
+            "count": 2
+        });
+        scrub_text_in_place(&mut value, &["supersecretvalue"]);
+        let rendered = value.to_string();
+        assert!(!rendered.contains("hunter2"), "{rendered}");
+        assert!(!rendered.contains("supersecretvalue"), "{rendered}");
+        assert_eq!(value["nested"][0], "keep");
+        assert_eq!(value["count"], 2);
     }
 }

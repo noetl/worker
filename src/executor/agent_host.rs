@@ -236,6 +236,8 @@ pub(crate) async fn run_hosted(
     let mut session = AgentSession::start(&rendered, ctx).await?;
     let mut tool_calls = 0u32;
     let mut children: Vec<String> = Vec::new();
+    let known_owned = super::command::known_secret_values(ctx);
+    let known_refs: Vec<&str> = known_owned.iter().map(String::as_str).collect();
 
     loop {
         let turn = session.next_turn().await?;
@@ -336,7 +338,7 @@ pub(crate) async fn run_hosted(
                             "duration_ms": t.elapsed().as_millis() as u64,
                             "input": preview(&call.input),
                             "result": preview(&Value::String(
-                                crate::scrub::scrub_secrets_in_text(&output.content, &[])
+                                crate::scrub::scrub_secrets_in_text(&output.content, &known_refs)
                                     .into_owned(),
                             )),
                         }),
