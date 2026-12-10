@@ -587,12 +587,14 @@ fn push_scrubbed_chain(
 ///      in a lowercase letter (`SecretAccessKey`, not `TOKENIZER`).  The
 ///      separator is `:` or `=`.  Quoted values are read by one forward
 ///      scan.  A quote after an odd run of backslashes closes immediately
-///      when another assignment follows.  A space or punctuation mark
-///      after that quote is only a candidate.  The value then runs to the
-///      last even quote on the line before the next assignment, whatever
-///      follows that quote (`password="Ab3\" xYz9Qw": …`).  With no later
-///      even quote the candidate still closes
-///      (`password="C:\dir\" user=bob`).  A glued unterminated `\"tail`
+///      when the next assignment would itself be redacted.  A space or
+///      punctuation mark after that quote is only a candidate.  Later even
+///      quotes are closers when they are glued or followed by punctuation
+///      (`Qw":`, `b"hunter2secret`), and the value runs to the last of
+///      those.  A quote that opens a new token (`retrying "connection
+///      refused"`) stops the search.  With no closer the candidate still
+///      closes (`password="C:\dir\" user=bob`).  A glued unterminated
+///      `\"tail`
 ///      is part of the value through the end of the line.  A bare value
 ///      is one repetition of `[REDACTED]`, of `=` or
 ///      `:` plus a quoted segment, or of a single character.  It may
@@ -1057,34 +1059,100 @@ fn backslash_run(bytes: &[u8], quote_at: usize) -> usize {
     count
 }
 
-/// The text after an odd `\"` starts another credential assignment, allowing
-/// leading spaces or tabs (`password="C:\dir\" password="next"`).
-fn assignment_starts_at(s: &str) -> bool {
-    let s = s.trim_start_matches([' ', '\t']);
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len()
-        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.' | b'-'))
-    {
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+}
+
+fn is_terminator(byte: u8) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t'
+            | b'\n'
+            | b'\r'
+            | b'&'
+            | b';'
+            | b','
+            | b')'
+            | b'}'
+            | b']'
+            | b':'
+            | b'.'
+            | b'!'
+            | b'?'
+            | b'>'
+            | b'|'
+            | b'\''
+            | b'"'
+    )
+}
+
+/// One forward index walk. No trim, so a long run of spaces is not re-scanned.
+fn skip_spaces(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
         i += 1;
     }
-    if i == 0 {
+    i
+}
+
+/// The text after an odd `\"` is an assignment this pass would actually redact.
+/// Bare `token:` is not: the assignment pass leaves it, so closing here leaks.
+fn redacted_assignment_follows(after: &str) -> bool {
+    let bytes = after.as_bytes();
+    let mut i = skip_spaces(bytes, 0);
+    let key_start = i;
+    while i < bytes.len() && is_ident_byte(bytes[i]) {
+        i += 1;
+    }
+    if i == key_start {
         return false;
     }
-    let rest = s[i..].trim_start_matches([' ', '\t']);
-    if !rest.starts_with(['=', ':']) {
+    let key = &after[key_start..i];
+    i = skip_spaces(bytes, i);
+    if i >= bytes.len() || (bytes[i] != b'=' && bytes[i] != b':') {
         return false;
     }
-    let place = keyword_place(&s[..i]);
-    place.ok && place.ends
+    let colon = bytes[i] == b':';
+    i = skip_spaces(bytes, i + 1);
+    let place = keyword_place(key);
+    if !place.ok || !place.ends || key_is_metadata_suffix(key) {
+        return false;
+    }
+    if key == "PASS" && colon {
+        return false;
+    }
+    if colon && key.eq_ignore_ascii_case("token") {
+        let quoted =
+            i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'\\');
+        if !quoted {
+            return false;
+        }
+    }
+    if (key.eq_ignore_ascii_case("pwd") || key.eq_ignore_ascii_case("oldpwd"))
+        && i < bytes.len()
+        && bytes[i] == b'/'
+    {
+        return false;
+    }
+    true
 }
 
 /// Space, tab, newline, or a delimiter. The quote ends a token.
 fn at_token_end(after: &str) -> bool {
-    matches!(
-        after.as_bytes().first(),
-        None | Some(b' ' | b'\t' | b'\n' | b'&' | b';' | b',' | b')' | b'}' | b']')
-    )
+    match after.as_bytes().first() {
+        None => true,
+        Some(&byte) => is_terminator(byte),
+    }
+}
+
+/// `retrying "connection refused"` opens a new token. `Qw":` and
+/// `b"hunter2secret` do not: those quotes belong to the value.
+fn even_quote_is_opener(bytes: &[u8], quote_at: usize) -> bool {
+    let preceded_by_boundary = quote_at == 0 || !is_ident_byte(bytes[quote_at - 1]);
+    let followed_by_non_terminator = match bytes.get(quote_at + 1) {
+        Some(&byte) => !is_terminator(byte),
+        None => false,
+    };
+    preceded_by_boundary && followed_by_non_terminator
 }
 
 fn scanned<'a>(
@@ -1138,28 +1206,19 @@ fn close_at_even_quote<'a>(s: &'a str, quote_at: usize) -> Scanned<'a> {
     scanned(s, 1, quote_at, quote_at, quote_at + 1)
 }
 
-/// A key/separator begins at `i`, and `i` is not in the middle of an identifier.
-fn assignment_boundary_at(s: &str, i: usize) -> bool {
-    if i > 0 {
-        let prev = s.as_bytes()[i - 1];
-        if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'.' | b'-') {
-            return false;
-        }
-    }
-    assignment_starts_at(&s[i..])
-}
-
 /// One forward pass over `"..."` or `'...'`.
 ///
 /// An even run of backslashes before a quote closes the value when no
-/// earlier odd quote is still pending. An odd run closes immediately when
-/// another assignment follows, so `password="C:\dir\" password="next"`
-/// redacts both. A space or punctuation mark after the odd quote is only a
-/// candidate. The value then extends to the last even quote on the line
-/// before the next `key=` / `key:` assignment, whatever byte follows that
-/// quote (`password="Ab3\" xYz9Qw": connection refused`). With no later
-/// even quote the candidate closes (`password="C:\dir\" user=bob`). With
-/// no candidate, a glued `\"tail` runs to the end of the line.
+/// earlier odd quote is still pending. An odd run closes immediately only
+/// when the following assignment would itself be redacted, so
+/// `password="C:\dir\" password="next"` redacts both and bare `token:` does
+/// not cut the value short. A space or punctuation mark after the odd quote
+/// is only a candidate. Each later even quote is then either an opener
+/// (`retrying "connection refused"`, which stops the search) or a closer /
+/// glued quote (`Qw":`, `b"hunter2secret`, which is recorded). The value
+/// ends at the last recorded quote. With none, the candidate closes
+/// (`password="C:\dir\" user=bob`). With no candidate, a glued `\"tail`
+/// runs to the end of the line.
 fn scan_plain_quoted(s: &str) -> Option<Scanned<'_>> {
     let bytes = s.as_bytes();
     let quote = *bytes.first()?;
@@ -1177,13 +1236,16 @@ fn scan_plain_quoted(s: &str) -> Option<Scanned<'_>> {
             let after = &s[i + 1..];
             if backslash_run(bytes, i).is_multiple_of(2) {
                 if pending.is_some() {
+                    if even_quote_is_opener(bytes, i) {
+                        break;
+                    }
                     last_even = Some(i);
                     i += 1;
                     continue;
                 }
                 return Some(close_at_even_quote(s, i));
             }
-            if assignment_starts_at(after) {
+            if redacted_assignment_follows(after) {
                 return Some(close_at_odd_quote(s, i));
             }
             if pending.is_none() && at_token_end(after) {
@@ -1191,9 +1253,6 @@ fn scan_plain_quoted(s: &str) -> Option<Scanned<'_>> {
             }
             i += 1;
             continue;
-        }
-        if pending.is_some() && assignment_boundary_at(s, i) {
-            break;
         }
         i = next_char(s, i);
     }
@@ -3247,5 +3306,47 @@ mod tests {
             assert_eq!(once.as_ref(), expect, "{raw}");
             assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
         }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_does_not_stop_inside_a_quoted_assignment() {
+        let cases = [
+            (
+                "credentials=\"{\\\"id\\\": \\\"svc\\\", \\\"key\\\": \\\"AbCdSecretValue\\\", \\\"dsn\\\": \\\"host=db password=pw\\\"}\"",
+                "credentials=\"[REDACTED]\"",
+            ),
+            (
+                "password=\"a \\\" b, token: hunter2secret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "password=\"a \\\" token: hunter2secret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "password=\"C:\\dir\\\" retrying \"connection refused\"",
+                "password=\"[REDACTED]\\\" retrying \"connection refused\"",
+            ),
+        ];
+        for (raw, expect) in cases {
+            let once = scrub_secrets_in_text(raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert!(!once.contains("AbCdSecretValue"), "{raw}");
+            assert!(!once.contains("hunter2secret"), "{raw}");
+            assert!(!once.contains("password=pw"), "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+        let mut spaced = String::from("password=\"a\\\" ");
+        spaced.extend(std::iter::repeat_n(' ', 400_000));
+        spaced.push_str("x\"");
+        let started = std::time::Instant::now();
+        let out = scrub_secrets_in_text(&spaced, &[]);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "whitespace run took {elapsed:?}"
+        );
+        assert_eq!(out.as_ref(), "password=\"[REDACTED]\"");
+        assert_eq!(scrub_secrets_in_text(&out, &[]).as_ref(), out.as_ref());
     }
 }
