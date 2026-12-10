@@ -588,9 +588,10 @@ fn push_scrubbed_chain(
 ///      separator is `:` or `=`.  Quoted values are read by one forward
 ///      scan.  A quote after an odd run of backslashes closes immediately
 ///      when another assignment follows.  A space or punctuation mark
-///      after that quote is only a candidate: a later even quote that
-///      ends the token wins (`password="a \" b \" hunter2secret" end`),
-///      and with no later quote the candidate still closes
+///      after that quote is only a candidate.  The value then runs to the
+///      last even quote on the line before the next assignment, whatever
+///      follows that quote (`password="Ab3\" xYz9Qw": …`).  With no later
+///      even quote the candidate still closes
 ///      (`password="C:\dir\" user=bob`).  A glued unterminated `\"tail`
 ///      is part of the value through the end of the line.  A bare value
 ///      is one repetition of `[REDACTED]`, of `=` or
@@ -1137,16 +1138,28 @@ fn close_at_even_quote<'a>(s: &'a str, quote_at: usize) -> Scanned<'a> {
     scanned(s, 1, quote_at, quote_at, quote_at + 1)
 }
 
+/// A key/separator begins at `i`, and `i` is not in the middle of an identifier.
+fn assignment_boundary_at(s: &str, i: usize) -> bool {
+    if i > 0 {
+        let prev = s.as_bytes()[i - 1];
+        if prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'.' | b'-') {
+            return false;
+        }
+    }
+    assignment_starts_at(&s[i..])
+}
+
 /// One forward pass over `"..."` or `'...'`.
 ///
-/// An even run of backslashes before a quote is a real closer. An odd run
-/// closes immediately when another assignment follows, so
-/// `password="C:\dir\" password="next"` redacts both. A space or
-/// punctuation mark after the odd quote is only a candidate. If a later
-/// even quote on the same line ends the token, that quote closes the value
-/// (`password="a \" b \" hunter2secret" end`). Otherwise the candidate
-/// closes (`password="C:\dir\" user=bob` keeps the tail). With no candidate,
-/// a glued `\"tail` runs to the end of the line.
+/// An even run of backslashes before a quote closes the value when no
+/// earlier odd quote is still pending. An odd run closes immediately when
+/// another assignment follows, so `password="C:\dir\" password="next"`
+/// redacts both. A space or punctuation mark after the odd quote is only a
+/// candidate. The value then extends to the last even quote on the line
+/// before the next `key=` / `key:` assignment, whatever byte follows that
+/// quote (`password="Ab3\" xYz9Qw": connection refused`). With no later
+/// even quote the candidate closes (`password="C:\dir\" user=bob`). With
+/// no candidate, a glued `\"tail` runs to the end of the line.
 fn scan_plain_quoted(s: &str) -> Option<Scanned<'_>> {
     let bytes = s.as_bytes();
     let quote = *bytes.first()?;
@@ -1155,30 +1168,37 @@ fn scan_plain_quoted(s: &str) -> Option<Scanned<'_>> {
     }
     let mut i = 1;
     let mut pending: Option<usize> = None;
+    let mut last_even: Option<usize> = None;
     while i < bytes.len() {
-        if bytes[i] == b'\n' {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
             break;
         }
-        if bytes[i] != quote {
-            i = next_char(s, i);
+        if bytes[i] == quote {
+            let after = &s[i + 1..];
+            if backslash_run(bytes, i).is_multiple_of(2) {
+                if pending.is_some() {
+                    last_even = Some(i);
+                    i += 1;
+                    continue;
+                }
+                return Some(close_at_even_quote(s, i));
+            }
+            if assignment_starts_at(after) {
+                return Some(close_at_odd_quote(s, i));
+            }
+            if pending.is_none() && at_token_end(after) {
+                pending = Some(i);
+            }
+            i += 1;
             continue;
         }
-        let after = &s[i + 1..];
-        if backslash_run(bytes, i).is_multiple_of(2) {
-            if let Some(quote_at) = pending {
-                if !at_token_end(after) {
-                    return Some(close_at_odd_quote(s, quote_at));
-                }
-            }
-            return Some(close_at_even_quote(s, i));
+        if pending.is_some() && assignment_boundary_at(s, i) {
+            break;
         }
-        if assignment_starts_at(after) {
-            return Some(close_at_odd_quote(s, i));
-        }
-        if pending.is_none() && at_token_end(after) {
-            pending = Some(i);
-        }
-        i += 1;
+        i = next_char(s, i);
+    }
+    if let Some(quote_at) = last_even {
+        return Some(close_at_even_quote(s, quote_at));
     }
     if let Some(quote_at) = pending {
         return Some(close_at_odd_quote(s, quote_at));
@@ -1298,9 +1318,9 @@ fn scrub_assignments(text: &str) -> std::borrow::Cow<'_, str> {
             continue;
         }
         if matched.start() > 0 && text.as_bytes()[matched.start() - 1].is_ascii_alphanumeric() {
-            // Same left edge as `(^|[^A-Za-z0-9])`. A letter or digit before
-            // the key is not a boundary (`notpassword=` stays). `_` is a
-            // boundary, so `_password=` and `DB_PASS=` still match.
+            // The match must not start after an ASCII letter or digit.
+            // `password` still ends the key, so `notpassword=secret` redacts.
+            // `_` is a boundary, so `_password=` and `DB_PASS=` match too.
             cursor = matched.start() + 1;
             continue;
         }
@@ -3191,6 +3211,40 @@ mod tests {
             let once = scrub_secrets_in_text(raw, &[]);
             assert_eq!(once.as_ref(), expect, "{raw}");
             assert!(!once.contains("hunter2secret"), "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_closes_at_the_last_even_quote() {
+        let leaked = "xYz9Qw";
+        let tails = [":", ".", "!", "?", ">", "|", "'"];
+        for tail in tails {
+            let raw = format!("password=\"Ab3\\\" {leaked}\"{tail} next");
+            let expect = format!("password=\"[REDACTED]\"{tail} next");
+            let once = scrub_secrets_in_text(&raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert!(!once.contains(leaked), "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+        let cases = [
+            (
+                "password=\"Ab3\\\" xYz9Qw\": connection refused",
+                "password=\"[REDACTED]\": connection refused",
+            ),
+            (
+                "password=\"Ab3\\\" xYz9Qw\"\r\nnext",
+                "password=\"[REDACTED]\"\r\nnext",
+            ),
+            ("'password=\"Ab3\\\" xYz9Qw\"'", "'password=\"[REDACTED]\"'"),
+            (
+                "password=\"a \\\" b\"hunter2secret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+        ];
+        for (raw, expect) in cases {
+            let once = scrub_secrets_in_text(raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
             assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
         }
     }
