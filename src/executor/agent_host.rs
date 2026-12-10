@@ -335,7 +335,10 @@ pub(crate) async fn run_hosted(
                             "is_error": output.is_error,
                             "duration_ms": t.elapsed().as_millis() as u64,
                             "input": preview(&call.input),
-                            "result": preview(&Value::String(output.content.clone())),
+                            "result": preview(&Value::String(
+                                crate::scrub::scrub_secrets_in_text(&output.content, &[])
+                                    .into_owned(),
+                            )),
                         }),
                     )
                     .await;

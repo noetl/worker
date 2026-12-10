@@ -674,6 +674,8 @@ impl CommandExecutor {
                 // transient failure on a fresh command stays retryable.
                 record_metric(true);
                 let terminal = e.is_terminal() || command.attempts >= MAX_PREDISPATCH_ATTEMPTS;
+                let known_secrets = known_secret_values(&ctx);
+                let known_refs: Vec<&str> = known_secrets.iter().map(String::as_str).collect();
                 return self
                     .handle_predispatch_failure(
                         &dispatch_client,
@@ -681,6 +683,7 @@ impl CommandExecutor {
                         ctx.call_index,
                         terminal,
                         anyhow::Error::new(e),
+                        &known_refs,
                     )
                     .await;
             }
@@ -700,6 +703,10 @@ impl CommandExecutor {
         for (alias, value) in alias_secrets {
             ctx.set_secret(&alias, &value);
         }
+        // Values to strip from stored error text. Logs stay pattern-only
+        // (`error_for_log`); these are the credentials this step resolved.
+        let known_secrets = known_secret_values(&ctx);
+        let known_refs: Vec<&str> = known_secrets.iter().map(String::as_str).collect();
 
         // RFC interop/AI-MCP Phase 2: `server: mcp/<path>` → the catalog `kind: Mcp`
         // resource's `spec.url`. A no-op (and no HTTP call) unless an `mcp` step
@@ -728,6 +735,7 @@ impl CommandExecutor {
                         ctx.call_index,
                         terminal,
                         anyhow::Error::new(e),
+                        &known_refs,
                     )
                     .await;
             }
@@ -748,6 +756,7 @@ impl CommandExecutor {
                             ctx.call_index,
                             true,
                             anyhow::anyhow!(msg),
+                            &known_refs,
                         )
                         .await;
                 }
@@ -772,6 +781,7 @@ impl CommandExecutor {
                         ctx.call_index,
                         true,
                         err,
+                        &known_refs,
                     )
                     .await;
             }
@@ -1035,13 +1045,20 @@ impl CommandExecutor {
                     // reports as a successful ToolResult) as a provider error.
                     let opted_in =
                         provider_error_policy == Some(super::mcp::ProviderErrorPolicy::Fail);
-                    let provider_error = provider_error_summary(&result_obj, 12).or_else(|| {
-                        if opted_in {
-                            super::mcp::mcp_transport_error(&tool_config.kind, result.data.as_ref())
-                        } else {
-                            None
-                        }
-                    });
+                    let provider_error = provider_error_summary(&result_obj, 12)
+                        .or_else(|| {
+                            if opted_in {
+                                super::mcp::mcp_transport_error(
+                                    &tool_config.kind,
+                                    result.data.as_ref(),
+                                )
+                            } else {
+                                None
+                            }
+                        })
+                        .map(|summary| {
+                            crate::scrub::scrub_secrets_in_text(&summary, &known_refs).into_owned()
+                        });
                     if let Some(summary) = provider_error {
                         crate::metrics::record_tool_result_error();
                         tracing::warn!(
@@ -1237,7 +1254,7 @@ impl CommandExecutor {
                     serde_json::json!({
                         "command_id": command.command_id.clone(),
                         "call_index": ctx.call_index,
-                        "error": crate::scrub::error_chain_for_log(&e),
+                        "error": crate::scrub::error_chain_for_log_with(&e, &known_refs),
                     }),
                 )
                 .await?;
@@ -1252,7 +1269,7 @@ impl CommandExecutor {
                     command.attempts,
                     serde_json::json!({
                         "command_id": command.command_id.clone(),
-                        "error": crate::scrub::error_chain_for_log(&e),
+                        "error": crate::scrub::error_chain_for_log_with(&e, &known_refs),
                     }),
                 )
                 .await?;
@@ -1325,7 +1342,7 @@ impl CommandExecutor {
                             command.attempts,
                             serde_json::json!({
                                 "command_id": command.command_id.clone(),
-                                "error": message,
+                                "error": crate::scrub::scrub_secrets_in_text(&message, &known_refs).into_owned(),
                             }),
                         )
                         .await?;
@@ -1675,7 +1692,9 @@ impl CommandExecutor {
                             "terminal_state": o.state,
                             "job_name": job_name,
                             "namespace": namespace,
-                            "reason": o.reason,
+                            "reason": o.reason.as_deref().map(|reason| {
+                                crate::scrub::scrub_secrets_in_text(reason, &[]).into_owned()
+                            }),
                             "completed_at": o.completed_at,
                             "via": "poll",
                         });
@@ -1693,7 +1712,7 @@ impl CommandExecutor {
                             "terminal_state": "error",
                             "job_name": job_name,
                             "namespace": namespace,
-                            "reason": e.to_string(),
+                            "reason": crate::scrub::scrub_secrets_in_text(&e.to_string(), &[]).into_owned(),
                             "via": "poll",
                         });
                         ("FAILED", ctx, "error".to_string())
@@ -1777,6 +1796,7 @@ impl CommandExecutor {
         call_index: usize,
         terminal: bool,
         error: anyhow::Error,
+        known_secrets: &[&str],
     ) -> Result<()> {
         if terminal {
             // Emit call.error — mirrors the post-dispatch error arm's
@@ -1800,7 +1820,7 @@ impl CommandExecutor {
                     // field — so an operator saw that a tool config was bad
                     // but not which key, and had to bisect the YAML by hand
                     // to find it (noetl/ai-meta#250).
-                    "error": crate::scrub::error_chain_for_log(error.as_ref()),
+                    "error": crate::scrub::error_chain_for_log_with(error.as_ref(), known_secrets),
                 }),
             )
             .await?;
@@ -1816,7 +1836,7 @@ impl CommandExecutor {
                 command.attempts,
                 serde_json::json!({
                     "command_id": command.command_id.clone(),
-                    "error": crate::scrub::error_chain_for_log(error.as_ref()),
+                    "error": crate::scrub::error_chain_for_log_with(error.as_ref(), known_secrets),
                 }),
             )
             .await?;
@@ -2152,6 +2172,46 @@ struct ShmPayload {
     /// Row count for the `IpcHint.row_count` field.  Only populated
     /// for the tabular path.
     row_count: Option<u64>,
+}
+
+/// Secret values in scope for this command.
+///
+/// `ctx.secrets` holds env-mounted keychain entries and auth aliases resolved
+/// for the step. The `keychain` template namespace holds the same credentials
+/// by field. Strings shorter than 8 bytes are dropped; [`crate::scrub::scrub_secrets_in_text`]
+/// applies that floor again.
+fn known_secret_values(ctx: &ExecutionContext) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in ctx.secrets.values() {
+        if value.len() >= 8 {
+            out.push(value.clone());
+        }
+    }
+    if let Some(keychain) = ctx.variables.get("keychain") {
+        collect_secret_strings(keychain, &mut out);
+    }
+    out
+}
+
+fn collect_secret_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(secret) => {
+            if secret.len() >= 8 {
+                out.push(secret.clone());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_secret_strings(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for child in map.values() {
+                collect_secret_strings(child, out);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
 }
 
 /// Find an MCP-standard `isError: true` marker anywhere in a tool result
@@ -4364,7 +4424,9 @@ mod tests {
             .split_once("\n#[cfg(test)]")
             .map_or(full_src, |(b, _)| b);
         assert!(
-            src.contains(r#""error": crate::scrub::error_chain_for_log(error.as_ref())"#),
+            src.contains(
+                r#""error": crate::scrub::error_chain_for_log_with(error.as_ref(), known_secrets)"#
+            ),
             "the pre-dispatch call.error payload must render the full chain, or the \
              serde detail naming the bad key is discarded again"
         );
@@ -4372,9 +4434,10 @@ mod tests {
         // pre-dispatch path emits a `call.error` AND a `command.failed`; fixing
         // one leaves the other dropping the cause, so a reader who happens to
         // look at the wrong event still learns nothing.
-        // `error_chain_for_log` keeps the cause and strips a request URL.
+        // `error_chain_for_log_with` keeps the cause, strips a request URL, and
+        // redacts embedded secrets. The post-dispatch arm passes `&known_refs`.
         assert_eq!(
-            src.matches(r#""error": crate::scrub::error_chain_for_log("#)
+            src.matches(r#""error": crate::scrub::error_chain_for_log_with("#)
                 .count(),
             4,
             "all four error-emit payloads must render the full chain"
@@ -6894,6 +6957,7 @@ mod tests {
                 anyhow::anyhow!(
                     "Credential alias 'pg_noetl_k8s' not found in keychain (server returned 404 for /api/credentials/pg_noetl_k8s)"
                 ),
+                &[],
             )
             .await
             .expect_err("handle_predispatch_failure always returns Err");
@@ -6949,6 +7013,7 @@ mod tests {
                 anyhow::anyhow!(
                     "transient error looking up credential alias 'pg_noetl_k8s' in keychain"
                 ),
+                &[],
             )
             .await
             .expect_err("handle_predispatch_failure always returns Err");
@@ -6959,6 +7024,94 @@ mod tests {
             "retryable pre-dispatch failure must emit no events, got: {events:?}"
         );
         handle.abort();
+    }
+
+    /// A tool `Err` is stored on `call.error`. The text is scrubbed before
+    /// it is written: assignment and bearer patterns, and a known secret
+    /// from the step's keychain. The words around the secret stay.
+    #[tokio::test]
+    async fn tool_error_event_redacts_embedded_secrets() {
+        use async_trait::async_trait;
+        use noetl_tools::error::ToolError;
+        use noetl_tools::registry::Tool;
+        use noetl_tools::result::ToolResult;
+
+        struct LeakingTool;
+        #[async_trait]
+        impl Tool for LeakingTool {
+            fn name(&self) -> &'static str {
+                "scrub_probe"
+            }
+            async fn execute(
+                &self,
+                _config: &ToolConfig,
+                _ctx: &ExecutionContext,
+            ) -> std::result::Result<ToolResult, ToolError> {
+                Err(ToolError::ExecutionFailed(
+                    "upstream rejected password=hunter2 Bearer abcdef123456 and supersecretvalue"
+                        .into(),
+                ))
+            }
+        }
+
+        let (base, recorded, handle) = start_mock_event_sink().await;
+        let mut executor = test_executor(&base);
+        executor
+            .keychain_env
+            .insert("db_password".into(), "supersecretvalue".into());
+        executor.tool_registry.register(LeakingTool);
+
+        let mut command = predispatch_command();
+        command.tool_kind = "scrub_probe".into();
+        command.input = serde_json::json!({
+            "tool_config": { "kind": "scrub_probe" }
+        });
+
+        let err = executor
+            .execute_with_server_url(&command, None)
+            .await
+            .expect_err("the probe tool fails");
+        assert!(
+            err.to_string().contains("supersecretvalue"),
+            "the returned error stays raw; only the stored event is scrubbed, got {err}"
+        );
+
+        let events = recorded.lock().unwrap();
+        for event_type in ["call.error", "command.failed"] {
+            let event = events
+                .iter()
+                .find(|e| e.get("event_type").and_then(|v| v.as_str()) == Some(event_type))
+                .unwrap_or_else(|| panic!("{event_type} missing: {events:?}"));
+            let error = event["context"]["error"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{event_type} error is not a string: {event}"));
+            assert!(!error.contains("hunter2"), "{event_type}: {error}");
+            assert!(!error.contains("abcdef123456"), "{event_type}: {error}");
+            assert!(!error.contains("supersecretvalue"), "{event_type}: {error}");
+            assert!(error.contains("upstream rejected"), "{event_type}: {error}");
+            assert!(
+                error.contains("password=[REDACTED]"),
+                "{event_type}: {error}"
+            );
+            assert!(error.contains("Bearer [REDACTED]"), "{event_type}: {error}");
+        }
+        handle.abort();
+    }
+
+    #[test]
+    fn known_secret_values_include_ctx_secrets_and_keychain_strings() {
+        let mut ctx = ExecutionContext::new(1, "step", "http://localhost");
+        ctx.set_secret("short", "short");
+        ctx.set_secret("db", "supersecretvalue");
+        ctx.variables.insert(
+            "keychain".into(),
+            serde_json::json!({"openai": {"api_key": "sk-live-known-value", "note": "tiny"}}),
+        );
+        let values = known_secret_values(&ctx);
+        assert!(values.iter().any(|v| v == "supersecretvalue"));
+        assert!(values.iter().any(|v| v == "sk-live-known-value"));
+        assert!(!values.iter().any(|v| v == "short"));
+        assert!(!values.iter().any(|v| v == "tiny"));
     }
 
     // --- noetl/ai-meta#145 G2 — container poll fallback helpers ---
