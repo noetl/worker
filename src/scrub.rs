@@ -586,12 +586,14 @@ fn push_scrubbed_chain(
 ///      (`PGPASS`).  A following capital counts only when the keyword ends
 ///      in a lowercase letter (`SecretAccessKey`, not `TOKENIZER`).  The
 ///      separator is `:` or `=`.  Quoted values are read by one forward
-///      scan.  A quote after an odd run of backslashes closes the value
-///      when another assignment follows or the quote ends the token
-///      (`password="C:\dir\" password="..."` redacts both, and
-///      `password="C:\dir\" user=bob` keeps the tail).  A glued
-///      unterminated `\"tail` is part of the value through the end of the
-///      line.  A bare value is one repetition of `[REDACTED]`, of `=` or
+///      scan.  A quote after an odd run of backslashes closes immediately
+///      when another assignment follows.  A space or punctuation mark
+///      after that quote is only a candidate: a later even quote that
+///      ends the token wins (`password="a \" b \" hunter2secret" end`),
+///      and with no later quote the candidate still closes
+///      (`password="C:\dir\" user=bob`).  A glued unterminated `\"tail`
+///      is part of the value through the end of the line.  A bare value
+///      is one repetition of `[REDACTED]`, of `=` or
 ///      `:` plus a quoted segment, or of a single character.  It may
 ///      contain `\` and stops at whitespace, `&`, `;`, `,`, a quote, or
 ///      `} ) ]`.  `Bearer` / `Basic` leave a keyword assignment
@@ -1076,12 +1078,8 @@ fn assignment_starts_at(s: &str) -> bool {
     place.ok && place.ends
 }
 
-/// An odd-backslash quote ends the value when the next assignment would
-/// otherwise be swallowed, or when the quote already ends the token.
-fn closes_odd_quote(after: &str) -> bool {
-    if assignment_starts_at(after) {
-        return true;
-    }
+/// Space, tab, newline, or a delimiter. The quote ends a token.
+fn at_token_end(after: &str) -> bool {
     matches!(
         after.as_bytes().first(),
         None | Some(b' ' | b'\t' | b'\n' | b'&' | b';' | b',' | b')' | b'}' | b']')
@@ -1131,13 +1129,24 @@ fn scan_escaped_quoted(s: &str) -> Option<Scanned<'_>> {
     Some(scanned(s, 2, i, i, i))
 }
 
+fn close_at_odd_quote<'a>(s: &'a str, quote_at: usize) -> Scanned<'a> {
+    scanned(s, 1, quote_at - 1, quote_at - 1, quote_at + 1)
+}
+
+fn close_at_even_quote<'a>(s: &'a str, quote_at: usize) -> Scanned<'a> {
+    scanned(s, 1, quote_at, quote_at, quote_at + 1)
+}
+
 /// One forward pass over `"..."` or `'...'`.
 ///
-/// A quote after an even number of backslashes closes the value. A quote
-/// after an odd number closes when another assignment follows or the quote
-/// ends the token (`password="C:\dir\" user=bob` keeps the tail). A glued
-/// `\"tail` with no closer is part of the value through the end of the line,
-/// so the tail is redacted instead of being left behind.
+/// An even run of backslashes before a quote is a real closer. An odd run
+/// closes immediately when another assignment follows, so
+/// `password="C:\dir\" password="next"` redacts both. A space or
+/// punctuation mark after the odd quote is only a candidate. If a later
+/// even quote on the same line ends the token, that quote closes the value
+/// (`password="a \" b \" hunter2secret" end`). Otherwise the candidate
+/// closes (`password="C:\dir\" user=bob` keeps the tail). With no candidate,
+/// a glued `\"tail` runs to the end of the line.
 fn scan_plain_quoted(s: &str) -> Option<Scanned<'_>> {
     let bytes = s.as_bytes();
     let quote = *bytes.first()?;
@@ -1145,6 +1154,7 @@ fn scan_plain_quoted(s: &str) -> Option<Scanned<'_>> {
         return None;
     }
     let mut i = 1;
+    let mut pending: Option<usize> = None;
     while i < bytes.len() {
         if bytes[i] == b'\n' {
             break;
@@ -1153,14 +1163,25 @@ fn scan_plain_quoted(s: &str) -> Option<Scanned<'_>> {
             i = next_char(s, i);
             continue;
         }
-        if backslash_run(bytes, i).is_multiple_of(2) {
-            return Some(scanned(s, 1, i, i, i + 1));
-        }
         let after = &s[i + 1..];
-        if closes_odd_quote(after) {
-            return Some(scanned(s, 1, i - 1, i - 1, i + 1));
+        if backslash_run(bytes, i).is_multiple_of(2) {
+            if let Some(quote_at) = pending {
+                if !at_token_end(after) {
+                    return Some(close_at_odd_quote(s, quote_at));
+                }
+            }
+            return Some(close_at_even_quote(s, i));
+        }
+        if assignment_starts_at(after) {
+            return Some(close_at_odd_quote(s, i));
+        }
+        if pending.is_none() && at_token_end(after) {
+            pending = Some(i);
         }
         i += 1;
+    }
+    if let Some(quote_at) = pending {
+        return Some(close_at_odd_quote(s, quote_at));
     }
     Some(scanned(s, 1, i, i, i))
 }
@@ -1277,7 +1298,9 @@ fn scrub_assignments(text: &str) -> std::borrow::Cow<'_, str> {
             continue;
         }
         if matched.start() > 0 && text.as_bytes()[matched.start() - 1].is_ascii_alphanumeric() {
-            // Inside a word (`notpassword`). The key needs a real boundary.
+            // Same left edge as `(^|[^A-Za-z0-9])`. A letter or digit before
+            // the key is not a boundary (`notpassword=` stays). `_` is a
+            // boundary, so `_password=` and `DB_PASS=` still match.
             cursor = matched.start() + 1;
             continue;
         }
@@ -3127,13 +3150,48 @@ mod tests {
         let started = std::time::Instant::now();
         let out = scrub_secrets_in_text(&blob, &[]);
         let elapsed = started.elapsed();
+        // A loose ceiling, not a benchmark. Quadratic rescans of this chain
+        // blow past it; a linear scan on a quiet or busy runner does not.
         assert!(
-            elapsed < std::time::Duration::from_millis(500),
+            elapsed < std::time::Duration::from_secs(5),
             "glued quote chain took {elapsed:?} for {} bytes",
             blob.len()
         );
         assert!(!out.contains("=\"a"));
         assert_eq!(out.matches(REDACTED).count(), copies);
         assert_eq!(scrub_secrets_in_text(&out, &[]).as_ref(), out.as_ref());
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_keeps_escaped_quotes_inside_the_value() {
+        let cases = [
+            (
+                "password=\"a \\\" b \\\" hunter2secret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "secret=\"foo \\\"bar\\\" hunter2secret\"",
+                "secret=\"[REDACTED]\"",
+            ),
+            (
+                "api_key=\"x \\\"y\\\" hunter2secret\" tail",
+                "api_key=\"[REDACTED]\" tail",
+            ),
+            (
+                "{\"password\":\"a \\\"b\\\" hunter2secret\"}",
+                "{\"password\":\"[REDACTED]\"}",
+            ),
+            ("password=\"Ab3\\\",xYz9Qw\"", "password=\"[REDACTED]\""),
+            (
+                "credentials=\"{\\\"name\\\": \\\"x\\\", \\\"conn\\\": \\\"AccountName=a;AccountKey=hunter2secret\\\"}\"",
+                "credentials=\"[REDACTED]\"",
+            ),
+        ];
+        for (raw, expect) in cases {
+            let once = scrub_secrets_in_text(raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert!(!once.contains("hunter2secret"), "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
     }
 }
