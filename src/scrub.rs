@@ -1094,8 +1094,27 @@ fn skip_spaces(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// The same skip decision `render_assignment` uses. Closing an outer quote
+/// on an assignment this returns true for leaves the rest of the value behind.
+fn assignment_is_skipped(key: &str, sep: &str, open_q: &str, value: &str) -> bool {
+    let place = keyword_place(key);
+    let bare = open_q.is_empty();
+    let runner_pass = key == "PASS" && sep.contains(':');
+    let bare_token_colon = bare && key.eq_ignore_ascii_case("token") && sep.contains(':');
+    let pwd_path = {
+        let lower = key.to_ascii_lowercase();
+        (lower == "pwd" || lower == "oldpwd") && value.starts_with('/')
+    };
+    !place.ok
+        || runner_pass
+        || value_is_status(value)
+        || digits_are_inert(value, place.ends)
+        || key_is_metadata_suffix(key)
+        || bare_token_colon
+        || pwd_path
+}
+
 /// The text after an odd `\"` is an assignment this pass would actually redact.
-/// Bare `token:` is not: the assignment pass leaves it, so closing here leaks.
 fn redacted_assignment_follows(after: &str) -> bool {
     let bytes = after.as_bytes();
     let mut i = skip_spaces(bytes, 0);
@@ -1107,33 +1126,81 @@ fn redacted_assignment_follows(after: &str) -> bool {
         return false;
     }
     let key = &after[key_start..i];
+    let sep_start = i;
     i = skip_spaces(bytes, i);
     if i >= bytes.len() || (bytes[i] != b'=' && bytes[i] != b':') {
         return false;
     }
-    let colon = bytes[i] == b':';
     i = skip_spaces(bytes, i + 1);
-    let place = keyword_place(key);
-    if !place.ok || !place.ends || key_is_metadata_suffix(key) {
-        return false;
+    let sep = &after[sep_start..i];
+    // A non-recursive peek. `scan_assignment_value` would re-enter this scan.
+    let scanned = peek_following_value(&after[i..]);
+    let rest = &after[i + scanned.consumed..];
+    let quote_remains = rest
+        .bytes()
+        .take_while(|byte| *byte != b'\n' && *byte != b'\r')
+        .any(|byte| byte == b'"' || byte == b'\'');
+    let skipped = assignment_is_skipped(key, sep, scanned.open_q, scanned.inner);
+    // A quoted secret (`password="next"`) stays outside this value. A quoted
+    // value that is already `[REDACTED]` does too, so a second pass does not
+    // swallow the key. A bare value closes the outer quote only when it is
+    // actually redacted and no quote remains after it.
+    if !scanned.open_q.is_empty() && !skipped {
+        return true;
     }
-    if key == "PASS" && colon {
-        return false;
+    if !scanned.open_q.is_empty() && !quote_remains {
+        return true;
     }
-    if colon && key.eq_ignore_ascii_case("token") {
-        let quoted =
-            i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'\\');
-        if !quoted {
-            return false;
-        }
-    }
-    if (key.eq_ignore_ascii_case("pwd") || key.eq_ignore_ascii_case("oldpwd"))
-        && i < bytes.len()
-        && bytes[i] == b'/'
-    {
+    if skipped || quote_remains {
         return false;
     }
     true
+}
+
+/// Value span for [`redacted_assignment_follows`]. Even quotes close; odd
+/// quotes stay inside. It does not look for a following assignment.
+fn peek_following_value(s: &str) -> Scanned<'_> {
+    let bytes = s.as_bytes();
+    if bytes.first() == Some(&b'\\') && bytes.get(1).is_some_and(|b| *b == b'"' || *b == b'\'') {
+        let quote = bytes[1];
+        let mut i = 2;
+        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == quote {
+                return scanned(s, 2, i, i, i + 2);
+            }
+            if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
+                i += 2;
+                continue;
+            }
+            i = next_char(s, i);
+        }
+        return scanned(s, 2, i, i, i);
+    }
+    if bytes.first().is_some_and(|b| *b == b'"' || *b == b'\'') {
+        let quote = bytes[0];
+        let mut i = 1;
+        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            if bytes[i] == quote && backslash_run(bytes, i).is_multiple_of(2) {
+                return scanned(s, 1, i, i, i + 1);
+            }
+            i = next_char(s, i);
+        }
+        return scanned(s, 1, i, i, i);
+    }
+    let mut i = 0;
+    while i < bytes.len() && bare_single_ok(bytes[i]) {
+        if s[i..].starts_with(REDACTED) {
+            i += REDACTED.len();
+            continue;
+        }
+        i = next_char(s, i);
+    }
+    Scanned {
+        inner: &s[..i],
+        open_q: "",
+        close_q: "",
+        consumed: i,
+    }
 }
 
 /// Space, tab, newline, or a delimiter. The quote ends a token.
@@ -1331,21 +1398,7 @@ fn render_assignment(
     value: &str,
     close_q: &str,
 ) -> String {
-    let place = keyword_place(key);
-    let bare = open_q.is_empty();
-    let runner_pass = key == "PASS" && sep.contains(':');
-    let bare_token_colon = bare && key.eq_ignore_ascii_case("token") && sep.contains(':');
-    let pwd_path = {
-        let lower = key.to_ascii_lowercase();
-        (lower == "pwd" || lower == "oldpwd") && value.starts_with('/')
-    };
-    let skip = !place.ok
-        || runner_pass
-        || value_is_status(value)
-        || digits_are_inert(value, place.ends)
-        || key_is_metadata_suffix(key)
-        || bare_token_colon
-        || pwd_path;
+    let skip = assignment_is_skipped(key, sep, open_q, value);
     let rendered = if skip {
         scrub_nested_assignments(value)
     } else {
@@ -3348,5 +3401,28 @@ mod tests {
         );
         assert_eq!(out.as_ref(), "password=\"[REDACTED]\"");
         assert_eq!(scrub_secrets_in_text(&out, &[]).as_ref(), out.as_ref());
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_keeps_inert_assignments_inside_the_quote() {
+        let inners = [
+            "password=true",
+            "password=false",
+            "secret=null",
+            "password=1234",
+            "pwd=x",
+            "token=[REDACTED]",
+        ];
+        for inner in inners {
+            let raw = format!("password=\"a \\\" {inner} hunter2secret\" end");
+            let once = scrub_secrets_in_text(&raw, &[]);
+            assert_eq!(once.as_ref(), "password=\"[REDACTED]\" end", "{raw}");
+            assert!(!once.contains("hunter2secret"), "{raw}");
+            assert_eq!(
+                scrub_secrets_in_text(&once, &[]).as_ref(),
+                "password=\"[REDACTED]\" end",
+                "{raw}"
+            );
+        }
     }
 }
