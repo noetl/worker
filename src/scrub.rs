@@ -277,54 +277,33 @@ fn is_vendor_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
 }
 
-fn vendor_body_matches(body: VendorBody, after: &str) -> bool {
-    let bytes = after.as_bytes();
+/// `rest` is the identifier run after the prefix, and nothing beyond it.
+/// Upper16 and Alnum36 are exact lengths; a longer run does not match.
+fn vendor_rest_matches(body: VendorBody, rest: &str) -> bool {
+    if rest.bytes().any(|b| !is_vendor_ident_byte(b)) {
+        return false;
+    }
     match body {
-        VendorBody::Flexible12 => {
-            let n = bytes
-                .iter()
-                .take_while(|b| is_vendor_ident_byte(**b))
-                .count();
-            n >= 12
-        }
+        VendorBody::Flexible12 => rest.len() >= 12,
         VendorBody::Upper16 => {
-            if bytes.len() < 16
-                || !bytes[..16]
-                    .iter()
+            rest.len() == 16
+                && rest
+                    .bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-            {
-                return false;
-            }
-            bytes
-                .get(16)
-                .is_none_or(|b| !b.is_ascii_uppercase() && !b.is_ascii_digit())
         }
         VendorBody::Alnum30Plus => {
-            let n = bytes
-                .iter()
-                .take_while(|b| b.is_ascii_alphanumeric())
-                .count();
-            n >= 30
+            rest.len() >= 30 && rest.bytes().all(|b| b.is_ascii_alphanumeric())
         }
-        VendorBody::Alnum36 => {
-            let n = bytes
-                .iter()
-                .take_while(|b| b.is_ascii_alphanumeric())
-                .count();
-            n == 36
-        }
+        VendorBody::Alnum36 => rest.len() == 36 && rest.bytes().all(|b| b.is_ascii_alphanumeric()),
     }
 }
 
-fn vendor_body_regex(body: VendorBody) -> &'static str {
-    match body {
-        VendorBody::Flexible12 => r"[A-Za-z0-9_-]{12,}",
-        // The shared end boundary rejects a following identifier byte, so
-        // these quantifiers are exact without lookahead.
-        VendorBody::Upper16 => r"[A-Z0-9]{16}",
-        VendorBody::Alnum30Plus => r"[A-Za-z0-9]{30,}",
-        VendorBody::Alnum36 => r"[A-Za-z0-9]{36}",
-    }
+fn ident_run(text: &str) -> &str {
+    let n = text
+        .bytes()
+        .take_while(|b| is_vendor_ident_byte(*b))
+        .count();
+    &text[..n]
 }
 
 /// Return `true` if the string content matches a known-secret pattern
@@ -387,7 +366,9 @@ pub fn looks_like_secret_value(s: &str) -> bool {
             // `;` are boundaries. `notsk-ant-…` is not: `t` is.
             let prev = abs.checked_sub(1).map(|i| s.as_bytes()[i]);
             let at_boundary = prev.is_none_or(|b| !is_vendor_ident_byte(b));
-            if at_boundary && vendor_body_matches(spec.body, &s[abs + spec.prefix.len()..]) {
+            if at_boundary
+                && vendor_rest_matches(spec.body, ident_run(&s[abs + spec.prefix.len()..]))
+            {
                 return true;
             }
             search_from = abs + spec.prefix.len();
@@ -598,20 +579,31 @@ fn push_scrubbed_chain(
 ///    rewritten.
 /// 3. Embedded patterns, replacing the match rather than the whole string:
 ///    - `Bearer` / `Basic` and a credential token (not an English word)
-///    - an identifier containing `password` / `passwd` / `pwd` / `secret` /
-///      `token` / `api_key` / `access_key` / `private_key` / `credential` /
-///      `passphrase` at a `_` / `-` / `.` boundary, or at the start or end
-///      of the key.  The separator is `:` or `=`.  A quoted value is
-///      redacted inside the quotes.  A bare value stops at whitespace,
-///      `&`, `;`, `,`, a quote, or `} ) ]`.
+///    - an identifier containing `password` / `passwd` / `pwd` / `pass` /
+///      `secret` / `token` / `api_key` / `access_key` / `private_key` /
+///      `credential` / `passphrase`.  `pass` counts only as the whole key,
+///      after `_` / `.` / `-`, or as the ending of an uppercase key
+///      (`PGPASS`).  A following capital counts only when the keyword ends
+///      in a lowercase letter (`SecretAccessKey`, not `TOKENIZER`).  The
+///      separator is `:` or `=`.  A quoted value, including one with `\"`
+///      inside, is redacted inside the quotes.  A bare value may contain
+///      `\`. It stops at whitespace, `&`, `;`, `,`, a quote, or `} ) ]`,
+///      and a `\` that escapes a quote stays outside the value.
+///      All-digit values are kept only when the keyword does not end the
+///      key (`token_limit=4096`).  Keys ending in `_name` / `_type` /
+///      `_ref` (and the camelCase `Name` / `Type` / `Ref`) stay.  A skipped
+///      match is scanned again for an assignment inside the value.
 ///    - `authorization`, `proxy-authorization`, `cookie`, `set-cookie`,
-///      and `x-auth-token` headers.  A scheme word stays and its credential
-///      is redacted; `digest`, `aws4-hmac-sha256`, `signature`, and `oauth`
-///      take the rest of the line (or the inside of the quotes).
+///      and `x-auth-token` headers.  A known scheme word stays and its
+///      credential is redacted, digits included; `digest`,
+///      `aws4-hmac-sha256`, `signature`, and `oauth` take the rest of the
+///      line (or the inside of the quotes).  `cookie` redacts the whole
+///      value.
 ///    - a compact JWT (`eyJ….eyJ….…`)
-///    - vendor-prefix tokens (the `VENDOR_PREFIXES` list) when the prefix is not
-///      glued to an identifier character and at least 12 token characters
-///      follow
+///    - vendor-prefix tokens from the shared spec table.  The match does not
+///      consume the following separator, and the body after the prefix must
+///      be exact (`Flexible12` at least 12, `AKIA`/`ASIA` exactly 16
+///      `[A-Z0-9]`, `hf_` 30 or more alphanumerics, `npm_` exactly 36)
 ///    - a PEM or PGP private-key block
 ///
 /// Nothing here panics on input.  The `regex` crate's engine is linear
@@ -772,27 +764,24 @@ static SECRET_PATTERNS: std::sync::LazyLock<SecretPatterns> = std::sync::LazyLoc
     specs.sort_by_key(|spec| std::cmp::Reverse(spec.prefix.len()));
     let alts = specs
         .iter()
-        .map(|spec| {
-            format!(
-                "(?:{}{})",
-                regex::escape(spec.prefix),
-                vendor_body_regex(spec.body)
-            )
-        })
+        .map(|spec| regex::escape(spec.prefix))
         .collect::<Vec<_>>()
         .join("|");
-    // Any byte that is not an identifier character is a boundary, including
-    // `(`, `[`, `/`, `{`, `<`, backtick and `;`. `end` is put back so a
-    // strict body stays exact without lookahead.
+    // The body is checked in `redact_vendor`. The separator after the token
+    // is not consumed, so the next token is still visible.
     let vendor = regex::Regex::new(&format!(
-        "(?P<bdy>^|[^A-Za-z0-9_-])(?P<tok>{alts})(?P<end>[^A-Za-z0-9_-]|$)"
+        "(?P<bdy>^|[^A-Za-z0-9_-])(?P<tok>(?:{alts})[A-Za-z0-9_-]*)"
     ))
     .expect("vendor secret pattern");
     let quoted_key = format!(
         r#"(?:(?P<kq1>\\?["'])(?P<key_q>{key})(?P<kq2>\\?["'])|(?P<key_bare>{key}))"#,
         key = ASSIGNMENT_KEY,
     );
-    let quoted_value = r#"(?:(?P<vq1>\\?")(?P<val_dq>(?:[^"\\\n]|\\[^"\n])*)(?P<vq2>\\?"|$)|(?P<sq1>\\?')(?P<val_sq>(?:[^'\n]|\\[^'\n])*)(?P<sq2>\\?'|$)|(?P<val_bare>\[REDACTED\]|[^ \t\n&;,"')}\]\\]+))"#;
+    // An escaped delimiter (`\"...\"`) closes on the next `\"`. A bare
+    // delimiter keeps `\"` inside the value (`\\.`). A trailing `\` at end
+    // of line is part of the value (`\\?`) so an unclosed quote still
+    // redacts. A bare value may contain `\` except where it escapes a quote.
+    let quoted_value = r#"(?:(?P<vq1>\\")(?P<val_dq>(?:[^"\\\n]|\\[^"\n])*\\?)(?P<vq2>\\"|$)|(?P<vq1p>")(?P<val_dqp>(?:[^"\\\n]|\\.)*\\?)(?P<vq2p>"|$)|(?P<sq1>\\')(?P<val_sq>(?:[^'\\\n]|\\[^'\n])*\\?)(?P<sq2>\\'|$)|(?P<sq1p>')(?P<val_sqp>(?:[^'\\\n]|\\.)*\\?)(?P<sq2p>'|$)|(?P<val_bare>\[REDACTED\]|(?:\\[^"' \t\n&;,)}\]]|[^ \t\n&;,"')}\]\\])+))"#;
     let assignment = format!(
         r"(?im)(?P<prefix>^|[^A-Za-z0-9]){quoted_key}(?P<sep>[ \t]*[:=][ \t]*){quoted_value}"
     );
@@ -854,33 +843,75 @@ fn credential_token(token: &str) -> bool {
 
 fn redact_vendor(caps: &regex::Captures<'_>) -> String {
     let bdy = cap(caps, "bdy").unwrap_or("");
-    let end = cap(caps, "end").unwrap_or("");
-    format!("{bdy}{REDACTED}{end}")
+    let tok = cap(caps, "tok").unwrap_or("");
+    let mut specs: Vec<&VendorSpec> = VENDOR_SPECS.iter().collect();
+    specs.sort_by_key(|spec| std::cmp::Reverse(spec.prefix.len()));
+    for spec in specs {
+        let Some(rest) = tok.strip_prefix(spec.prefix) else {
+            continue;
+        };
+        if vendor_rest_matches(spec.body, rest) {
+            return format!("{bdy}{REDACTED}");
+        }
+    }
+    full_match(caps)
 }
 
-fn keyword_sits_right(key: &str) -> bool {
+struct KeywordPlace {
+    /// A keyword sits where an assignment is allowed.
+    ok: bool,
+    /// That keyword is the end of the key. All-digit values are secrets
+    /// only in this case (`password=12345678`, not `token_limit=4096`).
+    ends: bool,
+}
+
+fn keyword_place(key: &str) -> KeywordPlace {
     static KEYWORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(KEYWORD_RE).expect("assignment keyword pattern")
     });
-    let mut pass_ends = false;
+    let mut place = KeywordPlace {
+        ok: false,
+        ends: false,
+    };
     for hit in KEYWORD.find_iter(key) {
         let kw = hit.as_str();
         let post = &key[hit.end()..];
-        if kw.eq_ignore_ascii_case("pass") {
-            if post.is_empty() {
-                pass_ends = true;
+        let pre = &key[..hit.start()];
+        let accepted = if kw.eq_ignore_ascii_case("pass") {
+            pass_keyword_ok(pre, post)
+        } else if post.is_empty() {
+            true
+        } else {
+            let b = post.as_bytes()[0];
+            if b == b'_' || b == b'.' || b == b'-' {
+                true
+            } else if b.is_ascii_uppercase() {
+                // CamelCase: `SecretAccessKey`, not `TOKENIZER`.
+                key.as_bytes()
+                    .get(hit.end().wrapping_sub(1))
+                    .is_some_and(|c| c.is_ascii_lowercase())
+            } else {
+                false
             }
-            continue;
-        }
-        if post.is_empty() {
-            return true;
-        }
-        let b = post.as_bytes()[0];
-        if b == b'_' || b == b'.' || b == b'-' || b.is_ascii_uppercase() {
-            return true;
+        };
+        if accepted {
+            place.ok = true;
+            if post.is_empty() {
+                place.ends = true;
+            }
         }
     }
-    pass_ends
+    place
+}
+
+/// `pass` is the whole key, follows `_` / `.` / `-`, or ends an uppercase
+/// key (`PGPASS`). `bypass` / `compass` / `surpass` end in `pass` after a
+/// lowercase letter and stay.
+fn pass_keyword_ok(pre: &str, post: &str) -> bool {
+    let prev = pre.as_bytes().last().copied();
+    let follows_sep = prev.is_some_and(|b| matches!(b, b'_' | b'.' | b'-'));
+    let ends_upper = post.is_empty() && prev.is_some_and(|b| b.is_ascii_uppercase());
+    (pre.is_empty() && post.is_empty()) || follows_sep || ends_upper
 }
 
 fn quote_was_present(token: Option<&str>) -> &str {
@@ -901,7 +932,7 @@ fn redact_bearer(caps: &regex::Captures<'_>) -> String {
     format!("{scheme} [REDACTED]")
 }
 
-fn assignment_value_is_inert(value: &str) -> bool {
+fn value_is_status(value: &str) -> bool {
     if value.is_empty() || value == REDACTED {
         return true;
     }
@@ -921,7 +952,13 @@ fn assignment_value_is_inert(value: &str) -> bool {
             | "not set"
             | "provided"
             | "present"
-    ) || value.bytes().all(|b| b.is_ascii_digit())
+    )
+}
+
+/// All-digit values are inert only when the keyword does not end the key.
+/// Header paths never call this.
+fn digits_are_inert(value: &str, keyword_ends: bool) -> bool {
+    !keyword_ends && !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn key_is_metadata_suffix(key: &str) -> bool {
@@ -939,52 +976,111 @@ fn key_is_metadata_suffix(key: &str) -> bool {
         "_ref",
         "_len",
     ];
+    const CAMEL: &[&str] = &[
+        "ExpiresIn",
+        "Length",
+        "Count",
+        "Name",
+        "Path",
+        "File",
+        "Type",
+        "Uri",
+        "Url",
+        "Ttl",
+        "Ref",
+        "Len",
+    ];
     let normalised = key.to_ascii_lowercase().replace('-', "_");
-    SUFFIXES.iter().any(|suffix| normalised.ends_with(suffix))
+    if SUFFIXES.iter().any(|suffix| normalised.ends_with(suffix)) {
+        return true;
+    }
+    let bytes = key.as_bytes();
+    CAMEL.iter().any(|suffix| {
+        key.ends_with(suffix)
+            && key.len() > suffix.len()
+            && bytes
+                .get(key.len() - suffix.len() - 1)
+                .is_some_and(|b| b.is_ascii_lowercase())
+    })
 }
 
 fn redact_assignment(caps: &regex::Captures<'_>) -> String {
     let Some(key) = cap(caps, "key_q").or_else(|| cap(caps, "key_bare")) else {
         return full_match(caps);
     };
-    if !keyword_sits_right(key) {
-        return full_match(caps);
-    }
     let sep = cap(caps, "sep").unwrap_or("");
-    let (value, open_q, close_q) = if cap(caps, "val_dq").is_some() {
-        (
-            cap(caps, "val_dq").unwrap_or(""),
-            quote_was_present(cap(caps, "vq1")),
-            quote_was_present(cap(caps, "vq2")),
-        )
-    } else if cap(caps, "val_sq").is_some() {
-        (
-            cap(caps, "val_sq").unwrap_or(""),
-            quote_was_present(cap(caps, "sq1")),
-            quote_was_present(cap(caps, "sq2")),
-        )
-    } else if let Some(value) = cap(caps, "val_bare") {
-        (value, "", "")
-    } else {
-        return full_match(caps);
-    };
+    let (value, open_q, close_q) =
+        if cap(caps, "val_dq").is_some() || cap(caps, "val_dqp").is_some() {
+            (
+                cap(caps, "val_dq")
+                    .or_else(|| cap(caps, "val_dqp"))
+                    .unwrap_or(""),
+                quote_was_present(cap(caps, "vq1").or_else(|| cap(caps, "vq1p"))),
+                quote_was_present(cap(caps, "vq2").or_else(|| cap(caps, "vq2p"))),
+            )
+        } else if cap(caps, "val_sq").is_some() || cap(caps, "val_sqp").is_some() {
+            (
+                cap(caps, "val_sq")
+                    .or_else(|| cap(caps, "val_sqp"))
+                    .unwrap_or(""),
+                quote_was_present(cap(caps, "sq1").or_else(|| cap(caps, "sq1p"))),
+                quote_was_present(cap(caps, "sq2").or_else(|| cap(caps, "sq2p"))),
+            )
+        } else if let Some(value) = cap(caps, "val_bare") {
+            (value, "", "")
+        } else {
+            return full_match(caps);
+        };
+    let place = keyword_place(key);
     let bare = open_q.is_empty();
+    let runner_pass = key == "PASS" && sep.contains(':');
     let bare_token_colon = bare && key.eq_ignore_ascii_case("token") && sep.contains(':');
     let pwd_path = {
         let lower = key.to_ascii_lowercase();
         (lower == "pwd" || lower == "oldpwd") && value.starts_with('/')
     };
-    if assignment_value_is_inert(value)
+    let skip = !place.ok
+        || runner_pass
+        || value_is_status(value)
+        || digits_are_inert(value, place.ends)
         || key_is_metadata_suffix(key)
         || bare_token_colon
-        || pwd_path
-    {
-        return full_match(caps);
-    }
+        || pwd_path;
     let prefix = cap(caps, "prefix").unwrap_or("");
     let kq1 = quote_was_present(cap(caps, "kq1"));
     let kq2 = quote_was_present(cap(caps, "kq2"));
-    format!("{prefix}{kq1}{key}{kq2}{sep}{open_q}{REDACTED}{close_q}")
+    let rendered = if skip {
+        scrub_nested_assignments(value)
+    } else {
+        std::borrow::Cow::Borrowed(REDACTED)
+    };
+    format!("{prefix}{kq1}{key}{kq2}{sep}{open_q}{rendered}{close_q}")
+}
+
+/// One extra pass over a skipped value, bounded so a chain of skipped keys
+/// cannot recurse without limit. Each pass scans only the value, which is
+/// shorter than the match that contained it.
+fn scrub_nested_assignments(value: &str) -> std::borrow::Cow<'_, str> {
+    thread_local! {
+        static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    struct DepthGuard;
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+        }
+    }
+    if value.is_empty() {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    if DEPTH.with(|cell| cell.get()) >= 8 {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    DEPTH.with(|cell| cell.set(cell.get() + 1));
+    let _guard = DepthGuard;
+    SECRET_PATTERNS
+        .assignment
+        .replace_all(value, redact_assignment)
 }
 
 fn scheme_is_known(scheme: &str) -> bool {
@@ -1025,7 +1121,7 @@ fn redact_authorization(caps: &regex::Captures<'_>) -> String {
         let value = cap(caps, "hval_dq")
             .or_else(|| cap(caps, "hval_sq"))
             .unwrap_or("");
-        if !cookie && assignment_value_is_inert(value) {
+        if !cookie && value_is_status(value) {
             return full_match(caps);
         }
         let (open_q, close_q) = if cap(caps, "hval_dq").is_some() {
@@ -1049,15 +1145,13 @@ fn redact_authorization(caps: &regex::Captures<'_>) -> String {
         if !scheme_is_known(scheme) && !credential_token(token) {
             return full_match(caps);
         }
-        if assignment_value_is_inert(token) && !scheme_is_known(scheme) {
+        if value_is_status(token) && !scheme_is_known(scheme) {
             return full_match(caps);
         }
         return format!("{prefix}{key_src}{sep}{scheme} [REDACTED]");
     }
     if let Some(value) = cap(caps, "hbare") {
-        if value == REDACTED
-            || (!cookie && (assignment_value_is_inert(value) || !credential_token(value)))
-        {
+        if value == REDACTED || (!cookie && (value_is_status(value) || !credential_token(value))) {
             return full_match(caps);
         }
         if cookie || credential_token(value) || value == REDACTED {
@@ -2298,7 +2392,6 @@ mod tests {
     #[test]
     fn scrub_secrets_in_text_skips_inert_assignment_values_and_plain_words() {
         for sample in [
-            "password=12345",
             "password=true",
             "password=\"\"",
             "secret_name=hunter2",
@@ -2310,6 +2403,19 @@ mod tests {
             "tokenizer=abcdef123456",
             "secretary=abcdef123456",
             "passwords_reset=abcdef123456",
+            "token_limit=4096",
+            "secret_version=3",
+            "bypass=hunter2",
+            "compass=hunter2",
+            "surpass=hunter2",
+            "trespass=hunter2",
+            "repass=hunter2",
+            "PASS: hunter2",
+            "--- PASS: hunter2",
+            "TOKENIZER=hunter2",
+            "secretName=hunter2",
+            "tokenType=access",
+            "secretRef=hunter2",
             "basic authentication failed badly",
             "authorization: required",
             "authorization failed",
@@ -2468,6 +2574,9 @@ mod tests {
             "password=hunter2",
             "Authorization: Basic dXNlcjpwYXNzd29yZA==",
             "password=[REDACTED]",
+            "keys: sk-ant-1234567890abcdef ghp_16C7e42F292c6912E7710c838347Ae178B4a",
+            "sk-ant-1234567890abcdef\nghp_16C7e42F292c6912E7710c838347Ae178B4a",
+            "AKIAIOSFODNN7EXAMPLE,ASIAIOSFODNN7EXAMPLE",
         ];
         for sample in samples {
             let once = scrub_secrets_in_text(sample, &[]).into_owned();
@@ -2566,5 +2675,58 @@ mod tests {
         assert!(!looks_like_secret_value("npm_lifecycle_event"));
         assert!(!looks_like_secret_value("ASIA_PACIFIC_JAPAN"));
         assert!(looks_like_secret_value("ASIAIOSFODNN7EXAMPLE"));
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_adjacent_vendor_tokens() {
+        let sk = "sk-ant-1234567890abcdef";
+        let ghp = "ghp_16C7e42F292c6912E7710c838347Ae178B4a";
+        let akia = "AKIAIOSFODNN7EXAMPLE";
+        let asia = "ASIAIOSFODNN7EXAMPLE";
+        assert_eq!(
+            scrub_secrets_in_text(&format!("keys: {sk} {ghp}"), &[]).as_ref(),
+            "keys: [REDACTED] [REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets_in_text(&format!("{sk}\n{ghp}"), &[]).as_ref(),
+            "[REDACTED]\n[REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets_in_text(&format!("{akia},{asia}"), &[]).as_ref(),
+            "[REDACTED],[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_numeric_passwords_and_nested_assignments() {
+        let cases = [
+            ("password=12345", "password=[REDACTED]"),
+            ("password=12345678", "password=[REDACTED]"),
+            ("PGPASSWORD=20240101", "PGPASSWORD=[REDACTED]"),
+            (
+                "{\"password\": \"123456\"}",
+                "{\"password\": \"[REDACTED]\"}",
+            ),
+            ("api_key=12345678901234", "api_key=[REDACTED]"),
+            ("DB_PASS=hunter2", "DB_PASS=[REDACTED]"),
+            ("PGPASS=hunter2", "PGPASS=[REDACTED]"),
+            ("pass=hunter2", "pass=[REDACTED]"),
+            (
+                "secret_name: password=hunter2",
+                "secret_name: password=[REDACTED]",
+            ),
+            ("token: password=hunter2", "token: password=[REDACTED]"),
+            (
+                "tokenizer: \"x password=hunter2\"",
+                "tokenizer: \"x password=[REDACTED]\"",
+            ),
+            ("password=\"a\\\"b\" end", "password=\"[REDACTED]\" end"),
+            ("password=abc\\def", "password=[REDACTED]"),
+            ("password=\"unterminated\\", "password=\"[REDACTED]"),
+            ("x-auth-token: 12345678", "x-auth-token: [REDACTED]"),
+        ];
+        for (raw, expect) in cases {
+            assert_eq!(scrub_secrets_in_text(raw, &[]).as_ref(), expect, "{raw}");
+        }
     }
 }
