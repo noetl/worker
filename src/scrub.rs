@@ -586,13 +586,16 @@ fn push_scrubbed_chain(
 ///      (`PGPASS`).  A following capital counts only when the keyword ends
 ///      in a lowercase letter (`SecretAccessKey`, not `TOKENIZER`).  The
 ///      separator is `:` or `=`.  A quoted value, including one with `\"`
-///      inside, is redacted inside the quotes.  A bare value may contain
-///      `\`. It stops at whitespace, `&`, `;`, `,`, a quote, or `} ) ]`,
-///      and a `\` that escapes a quote stays outside the value.
-///      All-digit values are kept only when the keyword does not end the
-///      key (`token_limit=4096`).  Keys ending in `_name` / `_type` /
-///      `_ref` (and the camelCase `Name` / `Type` / `Ref`) stay.  A skipped
-///      match is scanned again for an assignment inside the value.
+///      inside, is redacted inside the quotes.  A plain `\"` closes the
+///      value when no later unescaped quote is on the line, so
+///      `password="C:\dir\" user=bob` keeps the tail.  A bare value is one
+///      repetition of `[REDACTED]`, of `=` or `:` plus a quoted segment,
+///      or of a single character.  It may contain `\` and stops at
+///      whitespace, `&`, `;`, `,`, a quote, or `} ) ]`.  All-digit values
+///      are kept only when the keyword does not end the key
+///      (`token_limit=4096`).  Keys ending in `_name` / `_type` / `_ref`
+///      (and the camelCase `Name` / `Type` / `Ref`) stay.  A skipped match
+///      is scanned again for an assignment inside the value.
 ///    - `authorization`, `proxy-authorization`, `cookie`, `set-cookie`,
 ///      and `x-auth-token` headers.  A known scheme word stays and its
 ///      credential is redacted, digits included; `digest`,
@@ -777,11 +780,25 @@ static SECRET_PATTERNS: std::sync::LazyLock<SecretPatterns> = std::sync::LazyLoc
         r#"(?:(?P<kq1>\\?["'])(?P<key_q>{key})(?P<kq2>\\?["'])|(?P<key_bare>{key}))"#,
         key = ASSIGNMENT_KEY,
     );
-    // An escaped delimiter (`\"...\"`) closes on the next `\"`. A bare
-    // delimiter keeps `\"` inside the value (`\\.`). A trailing `\` at end
-    // of line is part of the value (`\\?`) so an unclosed quote still
-    // redacts. A bare value may contain `\` except where it escapes a quote.
-    let quoted_value = r#"(?:(?P<vq1>\\")(?P<val_dq>(?:[^"\\\n]|\\[^"\n])*\\?)(?P<vq2>\\"|$)|(?P<vq1p>")(?P<val_dqp>(?:[^"\\\n]|\\.)*\\?)(?P<vq2p>"|$)|(?P<sq1>\\')(?P<val_sq>(?:[^'\\\n]|\\[^'\n])*\\?)(?P<sq2>\\'|$)|(?P<sq1p>')(?P<val_sqp>(?:[^'\\\n]|\\.)*\\?)(?P<sq2p>'|$)|(?P<val_bare>\[REDACTED\]|(?:\\[^"' \t\n&;,)}\]]|[^ \t\n&;,"')}\]\\])+))"#;
+    // Escaped delimiters (`\"...\"`) close on the next `\"`. A plain quote
+    // keeps `\"` inside when a later unescaped quote closes it. Otherwise
+    // `\"` is the closer, and a trailing `\` at end of line stays in the
+    // value so an unclosed quote still redacts. `val_bare` is one
+    // repetition: the `[REDACTED]` unit, then `=` or `:` plus one of those
+    // quoted segments, then a single character. The marker is not only
+    // special at the start, and a nested `key="..."` stays inside the value.
+    let dq_esc = r#"(?:\\"(?:[^"\\\n]|\\[^"\n])*\\?(?:\\"|$))"#;
+    let dq_plain = r#"(?:"(?:(?:[^"\\\n]|\\.)*"|(?:[^"\\\n]|\\[^"\n])*\\?(?:\\"|$)))"#;
+    let sq_esc = r#"(?:\\'(?:[^'\\\n]|\\[^'\n])*\\?(?:\\'|$))"#;
+    let sq_plain = r#"(?:'(?:(?:[^'\\\n]|\\.)*'|(?:[^'\\\n]|\\[^'\n])*\\?(?:\\'|$)))"#;
+    let dq_esc_cap = r#"(?P<vq1>\\")(?P<val_dq>(?:[^"\\\n]|\\[^"\n])*\\?)(?P<vq2>\\"|$)"#;
+    let dq_plain_cap = r#"(?P<vq1p>")(?:(?P<val_dqp>(?:[^"\\\n]|\\.)*)(?P<vq2p>")|(?P<val_dqo>(?:[^"\\\n]|\\[^"\n])*\\?)(?P<vq2o>\\"|$))"#;
+    let sq_esc_cap = r#"(?P<sq1>\\')(?P<val_sq>(?:[^'\\\n]|\\[^'\n])*\\?)(?P<sq2>\\'|$)"#;
+    let sq_plain_cap = r#"(?P<sq1p>')(?:(?P<val_sqp>(?:[^'\\\n]|\\.)*)(?P<sq2p>')|(?P<val_sqo>(?:[^'\\\n]|\\[^'\n])*\\?)(?P<sq2o>\\'|$))"#;
+    let bare_chars = r#"(?:\\[^"' \t\n&;,)}\]]|[^ \t\n&;,"')}\]\\])"#;
+    let quoted_value = format!(
+        "(?:{dq_esc_cap}|{dq_plain_cap}|{sq_esc_cap}|{sq_plain_cap}|(?P<val_bare>(?:\\[REDACTED\\]|[=:](?:{dq_esc}|{dq_plain}|{sq_esc}|{sq_plain})|{bare_chars})+))"
+    );
     let assignment = format!(
         r"(?im)(?P<prefix>^|[^A-Za-z0-9]){quoted_key}(?P<sep>[ \t]*[:=][ \t]*){quoted_value}"
     );
@@ -1009,28 +1026,43 @@ fn redact_assignment(caps: &regex::Captures<'_>) -> String {
         return full_match(caps);
     };
     let sep = cap(caps, "sep").unwrap_or("");
-    let (value, open_q, close_q) =
-        if cap(caps, "val_dq").is_some() || cap(caps, "val_dqp").is_some() {
-            (
-                cap(caps, "val_dq")
-                    .or_else(|| cap(caps, "val_dqp"))
-                    .unwrap_or(""),
-                quote_was_present(cap(caps, "vq1").or_else(|| cap(caps, "vq1p"))),
-                quote_was_present(cap(caps, "vq2").or_else(|| cap(caps, "vq2p"))),
-            )
-        } else if cap(caps, "val_sq").is_some() || cap(caps, "val_sqp").is_some() {
-            (
-                cap(caps, "val_sq")
-                    .or_else(|| cap(caps, "val_sqp"))
-                    .unwrap_or(""),
-                quote_was_present(cap(caps, "sq1").or_else(|| cap(caps, "sq1p"))),
-                quote_was_present(cap(caps, "sq2").or_else(|| cap(caps, "sq2p"))),
-            )
-        } else if let Some(value) = cap(caps, "val_bare") {
-            (value, "", "")
-        } else {
-            return full_match(caps);
-        };
+    let (value, open_q, close_q) = if cap(caps, "val_dq").is_some()
+        || cap(caps, "val_dqp").is_some()
+        || cap(caps, "val_dqo").is_some()
+    {
+        (
+            cap(caps, "val_dq")
+                .or_else(|| cap(caps, "val_dqp"))
+                .or_else(|| cap(caps, "val_dqo"))
+                .unwrap_or(""),
+            quote_was_present(cap(caps, "vq1").or_else(|| cap(caps, "vq1p"))),
+            quote_was_present(
+                cap(caps, "vq2")
+                    .or_else(|| cap(caps, "vq2p"))
+                    .or_else(|| cap(caps, "vq2o")),
+            ),
+        )
+    } else if cap(caps, "val_sq").is_some()
+        || cap(caps, "val_sqp").is_some()
+        || cap(caps, "val_sqo").is_some()
+    {
+        (
+            cap(caps, "val_sq")
+                .or_else(|| cap(caps, "val_sqp"))
+                .or_else(|| cap(caps, "val_sqo"))
+                .unwrap_or(""),
+            quote_was_present(cap(caps, "sq1").or_else(|| cap(caps, "sq1p"))),
+            quote_was_present(
+                cap(caps, "sq2")
+                    .or_else(|| cap(caps, "sq2p"))
+                    .or_else(|| cap(caps, "sq2o")),
+            ),
+        )
+    } else if let Some(value) = cap(caps, "val_bare") {
+        (value, "", "")
+    } else {
+        return full_match(caps);
+    };
     let place = keyword_place(key);
     let bare = open_q.is_empty();
     let runner_pass = key == "PASS" && sep.contains(':');
@@ -1073,7 +1105,8 @@ fn scrub_nested_assignments(value: &str) -> std::borrow::Cow<'_, str> {
     if value.is_empty() {
         return std::borrow::Cow::Borrowed(value);
     }
-    if DEPTH.with(|cell| cell.get()) >= 8 {
+    // Nine skipped keys still reach an inner assignment (`secret_name: ` × 9).
+    if DEPTH.with(|cell| cell.get()) >= 9 {
         return std::borrow::Cow::Borrowed(value);
     }
     DEPTH.with(|cell| cell.set(cell.get() + 1));
@@ -2306,7 +2339,7 @@ mod tests {
         // Near-misses: a vendor run one character short, a two-segment JWT,
         // a Bearer token under 8 bytes, and the harmless phrases that must
         // not be rewritten. A backtracking engine is quadratic on this shape.
-        let near = "sk-abc1234567 eyJaaaa.bbbb Bearer abcdef1 token count=5 password reset failed ";
+        let near = "sk-abc1234567 eyJaaaa.bbbb Bearer abcdef1 token count=5 password reset failed tokenizer=\"aaaa\" tokenizer=[REDACTED] ";
         let mut blob = String::with_capacity(220_000);
         let mut repeats = 0;
         while blob.len() < 200_000 {
@@ -2569,19 +2602,34 @@ mod tests {
 
     #[test]
     fn scrub_secrets_in_text_is_idempotent_and_keeps_one_marker() {
+        let ghp = "ghp_16C7e42F292c6912E7710c838347Ae178B4a";
         let samples = [
-            "api_key=sk-ant-1234567890abcdef",
-            "password=hunter2",
-            "Authorization: Basic dXNlcjpwYXNzd29yZA==",
-            "password=[REDACTED]",
-            "keys: sk-ant-1234567890abcdef ghp_16C7e42F292c6912E7710c838347Ae178B4a",
-            "sk-ant-1234567890abcdef\nghp_16C7e42F292c6912E7710c838347Ae178B4a",
-            "AKIAIOSFODNN7EXAMPLE,ASIAIOSFODNN7EXAMPLE",
+            "api_key=sk-ant-1234567890abcdef".to_string(),
+            "password=hunter2".to_string(),
+            "Authorization: Basic dXNlcjpwYXNzd29yZA==".to_string(),
+            "password=[REDACTED]".to_string(),
+            "keys: sk-ant-1234567890abcdef ghp_16C7e42F292c6912E7710c838347Ae178B4a".to_string(),
+            "sk-ant-1234567890abcdef\nghp_16C7e42F292c6912E7710c838347Ae178B4a".to_string(),
+            "AKIAIOSFODNN7EXAMPLE,ASIAIOSFODNN7EXAMPLE".to_string(),
+            "secret_name: password=hunter2".to_string(),
+            "token: password=hunter2".to_string(),
+            "token_uri=/oauth?client_secret=abc12345".to_string(),
+            "tokenizer: password=[REDACTED]".to_string(),
+            "token: [password=hunter2]".to_string(),
+            "secret_name: password=\"hunter2secret\"".to_string(),
+            "token: password=\"hunter2\"".to_string(),
+            "secret_name: password=\\\"hunter2secret\\\"".to_string(),
+            "token_uri=/oauth?client_secret=\"abc12345\"".to_string(),
+            "credentials: password=\"hunter2\"".to_string(),
+            format!("credentials=user:{ghp}"),
+            "password=\"C:\\dir\\\" user=bob".to_string(),
         ];
         for sample in samples {
-            let once = scrub_secrets_in_text(sample, &[]).into_owned();
-            let twice = scrub_secrets_in_text(&once, &[]);
-            assert_eq!(twice.as_ref(), once, "{sample}");
+            let once = scrub_secrets_in_text(&sample, &[]).into_owned();
+            let twice = scrub_secrets_in_text(&once, &[]).into_owned();
+            let thrice = scrub_secrets_in_text(&twice, &[]);
+            assert_eq!(twice, once, "{sample}");
+            assert_eq!(thrice.as_ref(), once, "{sample}");
         }
         assert_eq!(
             scrub_secrets_in_text("api_key=sk-ant-1234567890abcdef", &[]).as_ref(),
@@ -2727,6 +2775,65 @@ mod tests {
         ];
         for (raw, expect) in cases {
             assert_eq!(scrub_secrets_in_text(raw, &[]).as_ref(), expect, "{raw}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_nested_quoted_values_without_growing_markers() {
+        let ghp = "ghp_16C7e42F292c6912E7710c838347Ae178B4a";
+        let creds = format!("credentials=user:{ghp}");
+        let cases = [
+            (
+                "secret_name: password=\"hunter2secret\" tail",
+                "secret_name: password=\"[REDACTED]\" tail",
+            ),
+            (
+                "secret_name: password='hunter2secret' tail",
+                "secret_name: password='[REDACTED]' tail",
+            ),
+            (
+                "secret_name: password=\\\"hunter2secret\\\" tail",
+                "secret_name: password=\\\"[REDACTED]\\\" tail",
+            ),
+            (
+                "token_uri=/oauth?client_secret=\"abc12345\"",
+                "token_uri=/oauth?client_secret=\"[REDACTED]\"",
+            ),
+            (
+                "token: password=\"hunter2\"",
+                "token: password=\"[REDACTED]\"",
+            ),
+            (
+                "credentials: password=\"hunter2\"",
+                "credentials: [REDACTED]",
+            ),
+            (creds.as_str(), "credentials=[REDACTED]"),
+            (
+                "password=\"C:\\dir\\\" user=bob",
+                "password=\"[REDACTED]\\\" user=bob",
+            ),
+        ];
+        for (raw, expect) in cases {
+            assert_eq!(scrub_secrets_in_text(raw, &[]).as_ref(), expect, "{raw}");
+        }
+        for n in 1..=9 {
+            let mut raw = "password=\"hunter2secret\"".to_string();
+            for _ in 0..n {
+                raw = format!("secret_name: {raw}");
+            }
+            let out = scrub_secrets_in_text(&raw, &[]);
+            assert!(
+                !out.contains("hunter2secret"),
+                "{n} secret_name wrappers leaked: {out}"
+            );
+        }
+        for sample in [
+            "secret_name: [REDACTED]] x",
+            "secret_name: db-creds",
+            "token_limit=4096",
+            "tokenizer: enabled",
+        ] {
+            assert_eq!(scrub_secrets_in_text(sample, &[]).as_ref(), sample);
         }
     }
 }
