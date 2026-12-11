@@ -587,9 +587,11 @@ fn push_scrubbed_chain(
 ///      in a lowercase letter (`SecretAccessKey`, not `TOKENIZER`).  The
 ///      separator is `:` or `=`.  Quoted values are read by one forward
 ///      scan.  A quote after an odd run of backslashes closes immediately
-///      when the next assignment would itself be redacted.  A space or
-///      punctuation mark after that quote is only a candidate.  Later even
-///      quotes are closers when they are glued or followed by punctuation
+///      only when the next assignment is one this pass would redact.  A
+///      non-keyword key (`b="..."`) does not, and neither does a quote
+///      that still closes this value.  A space or punctuation mark after
+///      that quote is only a candidate.  Later even quotes are closers
+///      when they are glued or followed by punctuation
 ///      (`Qw":`, `b"hunter2secret`), and the value runs to the last of
 ///      those.  A quote that opens a new token (`retrying "connection
 ///      refused"`) stops the search.  With no closer the candidate still
@@ -1114,6 +1116,19 @@ fn assignment_is_skipped(key: &str, sep: &str, open_q: &str, value: &str) -> boo
         || pwd_path
 }
 
+/// Whether `render_assignment` would redact this assignment.
+///
+/// `[REDACTED]` is skipped so a second pass does not wrap it again, but it
+/// still closes an outer quote when a real secret under the same key would
+/// have been redacted. The stand-in is not a status word, not all digits,
+/// and not a path, so only the key rules change the answer.
+fn assignment_would_redact(key: &str, sep: &str, open_q: &str, value: &str) -> bool {
+    if value == REDACTED {
+        return !assignment_is_skipped(key, sep, open_q, "secret-value");
+    }
+    !assignment_is_skipped(key, sep, open_q, value)
+}
+
 /// The text after an odd `\"` is an assignment this pass would actually redact.
 fn redacted_assignment_follows(after: &str) -> bool {
     let bytes = after.as_bytes();
@@ -1140,21 +1155,28 @@ fn redacted_assignment_follows(after: &str) -> bool {
         .bytes()
         .take_while(|byte| *byte != b'\n' && *byte != b'\r')
         .any(|byte| byte == b'"' || byte == b'\'');
+    let would_redact = assignment_would_redact(key, sep, scanned.open_q, scanned.inner);
+    // A plain peek can stop on the next value's opening quote. The inner
+    // then ends at `=` or `:`, and that assignment sits outside this value.
+    let ate_next_opener = scanned.open_q.len() == 1
+        && scanned
+            .inner
+            .as_bytes()
+            .last()
+            .is_some_and(|byte| *byte == b'=' || *byte == b':');
     let skipped = assignment_is_skipped(key, sep, scanned.open_q, scanned.inner);
-    // A quoted secret (`password="next"`) stays outside this value. A quoted
-    // value that is already `[REDACTED]` does too, so a second pass does not
-    // swallow the key. A bare value closes the outer quote only when it is
-    // actually redacted and no quote remains after it.
-    if !scanned.open_q.is_empty() && !skipped {
+    if !scanned.open_q.is_empty() && would_redact && ate_next_opener {
         return true;
     }
-    if !scanned.open_q.is_empty() && !quote_remains {
+    // Only a following assignment this pass would redact closes the value.
+    // `b="hunter2secret"` is not one of those, so the tail stays inside.
+    if !scanned.open_q.is_empty() && !quote_remains && would_redact {
         return true;
     }
     if skipped || quote_remains {
         return false;
     }
-    true
+    would_redact
 }
 
 /// Value span for [`redacted_assignment_follows`]. Even quotes close; odd
@@ -3423,6 +3445,105 @@ mod tests {
                 "password=\"[REDACTED]\" end",
                 "{raw}"
             );
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_keeps_escaped_inner_assignments_inside_the_quote() {
+        // Debug form (`\"` inside a quoted value) and JSON form (the same
+        // value inside a JSON string). The last pair is Debug of a string
+        // that already contains `\"`, so each quote is written `\\\"`.
+        let cases = [
+            (
+                "password=\"a \\\" b=\\\"hunter2secret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "password=\"a \\\" password=\\\"hunter2secret\\\"\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "password=\"a \\\" password=\\\"hunter2secret\\\" tailsecret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "password=\"a \\\" b=\\\"hunter2secret\\\" tailsecret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "{\"password\":\"a \\\" b=\\\"hunter2secret\"}",
+                "{\"password\":\"[REDACTED]\"}",
+            ),
+            (
+                "{\"password\":\"a \\\" password=\\\"hunter2secret\\\"\"}",
+                "{\"password\":\"[REDACTED]\"}",
+            ),
+            (
+                "password=\"a \\\\\\\" b=\\\\\\\"hunter2secret\"",
+                "password=\"[REDACTED]\"",
+            ),
+            (
+                "password=\"a \\\\\\\" password=\\\\\\\"hunter2secret\\\\\\\"\"",
+                "password=\"[REDACTED]\"",
+            ),
+        ];
+        for (raw, expect) in cases {
+            let once = scrub_secrets_in_text(raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert!(!once.contains("hunter2secret"), "{raw}");
+            assert!(!once.contains("tailsecret"), "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_escaped_quote_corpus_is_idempotent_and_does_not_leak() {
+        let secret = "hunter2secret";
+        let corpus = [
+            "password=\"a \\\" b=\\\"hunter2secret\" end",
+            "password=\"a \\\" password=\\\"hunter2secret\\\"\" end",
+            "password=\"a \\\" password=\\\"hunter2secret\\\" tailsecret\" end",
+            "password=\"a \\\" b=\\\"hunter2secret\\\" tailsecret\" end",
+            "{\"password\":\"a \\\" b=\\\"hunter2secret\"}",
+            "{\"password\":\"a \\\" password=\\\"hunter2secret\\\"\"}",
+            "password=\"a \\\\\\\" b=\\\\\\\"hunter2secret\"",
+            "password=\"a \\\\\\\" password=\\\\\\\"hunter2secret\\\\\\\"\"",
+            "password=\"a \\\" b \\\" hunter2secret\" end",
+            "secret=\"foo \\\"bar\\\" hunter2secret\"",
+            "api_key=\"x \\\"y\\\" hunter2secret\" tail",
+            "{\"password\":\"a \\\"b\\\" hunter2secret\"}",
+            "password=\"Ab3\\\",xYz9Qw\"",
+            "credentials=\"{\\\"name\\\": \\\"x\\\", \\\"conn\\\": \\\"AccountName=a;AccountKey=hunter2secret\\\"}\"",
+            "password=\"Ab3\\\" xYz9Qw\": connection refused",
+            "password=\"Ab3\\\" xYz9Qw\"\r\nnext",
+            "'password=\"Ab3\\\" xYz9Qw\"'",
+            "password=\"a \\\" b\"hunter2secret\" end",
+            "credentials=\"{\\\"id\\\": \\\"svc\\\", \\\"key\\\": \\\"AbCdSecretValue\\\", \\\"dsn\\\": \\\"host=db password=pw\\\"}\"",
+            "password=\"a \\\" b, token: hunter2secret\" end",
+            "password=\"a \\\" token: hunter2secret\" end",
+            "password=\"C:\\dir\\\" retrying \"connection refused\"",
+            "password=\"C:\\dir\\\" password=\\\"hunter2secret\\\"",
+            "password=\"C:\\dir\\\\\\\" password=\\\"hunter2secret\\\"",
+            "password=\"a\\\"password=\"hunter2secret\"",
+            "password=\"hunter2\\\"tail",
+            "password=\"C:\\dir\\\" user=bob",
+            "password=\"a \\\" password=true hunter2secret\" end",
+            "password=\"a \\\" password=false hunter2secret\" end",
+            "password=\"a \\\" secret=null hunter2secret\" end",
+            "password=\"a \\\" password=1234 hunter2secret\" end",
+            "password=\"a \\\" pwd=x hunter2secret\" end",
+            "password=\"a \\\" token=[REDACTED] hunter2secret\" end",
+            "token_type: Bearer password=\\\"hunter2secret\\\"",
+            "auth: Basic password=hunter2secret",
+        ];
+        for raw in corpus {
+            let once = scrub_secrets_in_text(raw, &[]).into_owned();
+            let twice = scrub_secrets_in_text(&once, &[]);
+            assert_eq!(twice.as_ref(), once, "{raw}");
+            assert!(!once.contains(secret), "{raw} -> {once}");
+            assert!(!once.contains("AbCdSecretValue"), "{raw} -> {once}");
+            assert!(!once.contains("tailsecret"), "{raw} -> {once}");
+            assert!(!once.contains("password=pw"), "{raw} -> {once}");
         }
     }
 }
