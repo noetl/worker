@@ -35,6 +35,12 @@
 //! Both checks recurse into nested objects + arrays.  The replacement
 //! string is [`REDACTED`].
 //!
+//! Free-text errors are a third case.  [`scrub_secrets_in_text`] redacts
+//! a known value, a `password=` assignment, a `Bearer` token, or a PEM
+//! block inside a sentence and leaves the surrounding words in place.
+//! [`scrub_in_place`] still replaces a string only when the whole value
+//! looks like a secret.
+//!
 //! ## What does NOT get redacted
 //!
 //! - **Keychain-manifest-driven values** (Python's `_keychain_manifest`
@@ -149,6 +155,157 @@ pub fn is_sensitive_key(key: &str) -> bool {
     false
 }
 
+/// How many characters after a vendor prefix are part of the token.
+///
+/// Strict bodies keep short identifier names (`hf_hub_download`,
+/// `npm_lifecycle_event`, `ASIA_PACIFIC`) from being treated as keys.
+#[derive(Clone, Copy)]
+enum VendorBody {
+    /// `[A-Za-z0-9_-]{12,}`.
+    Flexible12,
+    /// Exactly 16 `[A-Z0-9]`, and the next byte is not one of those.
+    Upper16,
+    /// 30 or more `[A-Za-z0-9]` (an underscore ends the run).
+    Alnum30Plus,
+    /// Exactly 36 `[A-Za-z0-9]`.
+    Alnum36,
+}
+
+struct VendorSpec {
+    prefix: &'static str,
+    body: VendorBody,
+}
+
+/// One table for [`looks_like_secret_value`] and the text scrubber.
+/// Longer prefixes are listed first so `sk-ant-` wins over `sk-`.
+const VENDOR_SPECS: &[VendorSpec] = &[
+    VendorSpec {
+        prefix: "github_pat_",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "sk-ant-",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "sk_live_",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "rk_live_",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "glpat-",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "xapp-",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "ya29.",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "ghp_",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "ghs_",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "gho_",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "ghu_",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "ghr_",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "xoxb-",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "xoxa-",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "xoxp-",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "xoxr-",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "xoxs-",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "AIza",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "AKIA",
+        body: VendorBody::Upper16,
+    },
+    VendorSpec {
+        prefix: "ASIA",
+        body: VendorBody::Upper16,
+    },
+    VendorSpec {
+        prefix: "sk-",
+        body: VendorBody::Flexible12,
+    },
+    VendorSpec {
+        prefix: "hf_",
+        body: VendorBody::Alnum30Plus,
+    },
+    VendorSpec {
+        prefix: "npm_",
+        body: VendorBody::Alnum36,
+    },
+];
+
+fn is_vendor_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// `rest` is the identifier run after the prefix, and nothing beyond it.
+/// Upper16 and Alnum36 are exact lengths; a longer run does not match.
+fn vendor_rest_matches(body: VendorBody, rest: &str) -> bool {
+    if rest.bytes().any(|b| !is_vendor_ident_byte(b)) {
+        return false;
+    }
+    match body {
+        VendorBody::Flexible12 => rest.len() >= 12,
+        VendorBody::Upper16 => {
+            rest.len() == 16
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        }
+        VendorBody::Alnum30Plus => {
+            rest.len() >= 30 && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+        }
+        VendorBody::Alnum36 => rest.len() == 36 && rest.bytes().all(|b| b.is_ascii_alphanumeric()),
+    }
+}
+
+fn ident_run(text: &str) -> &str {
+    let n = text
+        .bytes()
+        .take_while(|b| is_vendor_ident_byte(*b))
+        .count();
+    &text[..n]
+}
+
 /// Return `true` if the string content matches a known-secret pattern
 /// regardless of where it lives in the JSON tree.  Catches credentials
 /// that leak through a non-sensitive key name (`stdout: "Bearer ..."`,
@@ -200,49 +357,21 @@ pub fn looks_like_secret_value(s: &str) -> bool {
     // stdout (`"failed to auth with sk-ant-..."`), not just as
     // standalone values.  Python's `SECRET_VALUE_PATTERNS` apply
     // the same "anywhere with separator" check.
-    static VENDOR_PREFIXES: &[&str] = &[
-        "sk-ant-",
-        "sk-",
-        "AIza",
-        "ya29.",
-        "ghp_",
-        "ghs_",
-        "gho_",
-        "ghu_",
-        "ghr_",
-        "github_pat_",
-        "xoxb-",
-        "xoxa-",
-        "xoxp-",
-        "xoxr-",
-        "xoxs-",
-    ];
-    for prefix in VENDOR_PREFIXES {
+    for spec in VENDOR_SPECS {
         let mut search_from = 0;
-        while let Some(rel) = s[search_from..].find(prefix) {
+        while let Some(rel) = s[search_from..].find(spec.prefix) {
             let abs = search_from + rel;
-            // Require the prefix to be at the start of the string
-            // OR preceded by a separator — guards against the
-            // sub-prefix landing inside a longer harmless token.
-            let at_boundary = abs == 0
-                || matches!(
-                    s.as_bytes()[abs - 1],
-                    b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b':' | b'=' | b','
-                );
-            if at_boundary {
-                let after = &s[abs + prefix.len()..];
-                // Take the contiguous run of token-y chars after
-                // the prefix; if it's ≥ 12 chars it's almost
-                // certainly a real credential.
-                let run: String = after
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                    .collect();
-                if run.len() >= 12 {
-                    return true;
-                }
+            // The prefix is at the start, or the previous byte is not an
+            // identifier character. `(`, `[`, `/`, `{`, `<`, `` ` `` and
+            // `;` are boundaries. `notsk-ant-…` is not: `t` is.
+            let prev = abs.checked_sub(1).map(|i| s.as_bytes()[i]);
+            let at_boundary = prev.is_none_or(|b| !is_vendor_ident_byte(b));
+            if at_boundary
+                && vendor_rest_matches(spec.body, ident_run(&s[abs + spec.prefix.len()..]))
+            {
+                return true;
             }
-            search_from = abs + prefix.len();
+            search_from = abs + spec.prefix.len();
             if search_from >= s.len() {
                 break;
             }
@@ -381,20 +510,1159 @@ fn format_origin(url: &url::Url, mask: bool) -> String {
 /// [`redact_url_for_log`].
 ///
 /// When nothing in the chain contained a URL, the historical top-level
-/// `Display` is returned unchanged.
+/// `Display` is returned unchanged.  Either way the text then goes through
+/// [`scrub_secrets_in_text`] with no known values, so a credential embedded
+/// in the message is redacted too.  Callers that hold the step's secret
+/// values use [`error_chain_for_log_with`] on the stored payload.
 pub fn error_for_log(err: &(dyn std::error::Error + 'static)) -> String {
     let (raw, safe) = error_chain(err);
-    if raw == safe {
+    let base = if raw == safe {
         err.to_string()
     } else {
         safe.join(": ")
+    };
+    scrub_secrets_in_text(&base, &[]).into_owned()
+}
+
+/// Full source chain, with request URLs removed and embedded secrets
+/// redacted.  Use this where `{:#}` was required so a cause (a serde key,
+/// a connect error) is not discarded.
+///
+/// Patterns only: no known secret values.  Stored payloads that can name
+/// the step's credentials use [`error_chain_for_log_with`].
+pub fn error_chain_for_log(err: &(dyn std::error::Error + 'static)) -> String {
+    error_chain_for_log_with(err, &[])
+}
+
+/// [`error_chain_for_log`] plus exact replacement of `known` secret values
+/// (length at least 8). URLs are scrubbed first, then known values, then
+/// patterns, so a known URL cannot leave a `?sig=` query behind.
+pub fn error_chain_for_log_with(err: &(dyn std::error::Error + 'static), known: &[&str]) -> String {
+    let mut parts = Vec::new();
+    push_scrubbed_chain(err, known, &mut parts, 0);
+    parts.join(": ")
+}
+
+fn push_scrubbed_chain(
+    err: &(dyn std::error::Error + 'static),
+    known: &[&str],
+    out: &mut Vec<String>,
+    depth: usize,
+) {
+    if depth > 12 {
+        return;
+    }
+    // Reqwest's `Display` appends ` for url (...)`.  Strip that span the
+    // same way [`error_chain`] does, then let [`scrub_secrets_in_text`]
+    // scrub any URL still left, known values, and embedded patterns.
+    let shown = if let Some(re) = err.downcast_ref::<reqwest::Error>() {
+        display_reqwest_without_url(re)
+    } else {
+        err.to_string()
+    };
+    out.push(scrub_secrets_in_text(&shown, known).into_owned());
+    if let Some(source) = err.source() {
+        push_scrubbed_chain(source, known, out, depth + 1);
     }
 }
 
-/// Full source chain, with request URLs removed.  Use this where `{:#}` was
-/// required so a cause (a serde key, a connect error) is not discarded.
-pub fn error_chain_for_log(err: &(dyn std::error::Error + 'static)) -> String {
-    error_chain(err).1.join(": ")
+/// Redact secrets inside free text.  The surrounding words stay.
+///
+/// Order, each pass linear:
+///
+/// 1. [`scrub_urls_in_text`].  This runs before known values so a known URL
+///    that is only a prefix of a longer URL cannot leave `?sig=` behind.
+/// 2. Exact `known` values of at least 8 bytes.  Overlapping matches are
+///    replaced as one span, so a shorter value inside a longer one does not
+///    leave a fragment.  A shorter string is ignored.  A value that is
+///    itself a substring of [`REDACTED`] is ignored so the marker is not
+///    rewritten.
+/// 3. Embedded patterns, replacing the match rather than the whole string:
+///    - `Bearer` / `Basic` and a credential token (not an English word)
+///    - an identifier containing `password` / `passwd` / `pwd` / `pass` /
+///      `secret` / `token` / `api_key` / `access_key` / `private_key` /
+///      `credential` / `passphrase`.  `pass` counts only as the whole key,
+///      after `_` / `.` / `-`, or as the ending of an uppercase key
+///      (`PGPASS`).  A following capital counts only when the keyword ends
+///      in a lowercase letter (`SecretAccessKey`, not `TOKENIZER`).  The
+///      separator is `:` or `=`.  Quoted values are read by one forward
+///      scan.  A quote after an odd run of backslashes closes immediately
+///      only when the next assignment is one this pass would redact.  A
+///      non-keyword key (`b="..."`) does not, and neither does a quote
+///      that still closes this value.  A space or punctuation mark after
+///      that quote is only a candidate.  Later even quotes are closers
+///      when they are glued or followed by punctuation
+///      (`Qw":`, `b"hunter2secret`), and the value runs to the last of
+///      those.  A quote that opens a new token (`retrying "connection
+///      refused"`) stops the search.  A quote after `"`, `'`, or a
+///      non-ASCII byte does not (`\"\"tail`).  With no closer the candidate
+///      still closes (`password="C:\dir\" user=bob`).  A glued unterminated
+///      `\"tail`
+///      is part of the value through the end of the line.  A bare value
+///      is one repetition of `[REDACTED]`, of `=` or
+///      `:` plus a quoted segment, or of a single character.  An embedded
+///      keyword assignment stays inside it, so a skipped key is scanned
+///      again (`token:password= hunter2secret`).  It may
+///      contain `\` and stops at whitespace, `&`, `;`, `,`, a quote, or
+///      `} ) ]`.  `Bearer` / `Basic` leave a keyword assignment
+///      (`password=`, `secret=`, `token=`) unchanged so this pass redacts
+///      it.  All-digit values
+///      are kept only when the keyword does not end the key
+///      (`token_limit=4096`).  Keys ending in `_name` / `_type` / `_ref`
+///      (and the camelCase `Name` / `Type` / `Ref`) stay.  A skipped match
+///      is scanned again for an assignment inside the value.
+///    - `authorization`, `proxy-authorization`, `cookie`, `set-cookie`,
+///      and `x-auth-token` headers.  A known scheme word stays and its
+///      credential is redacted, digits included; `digest`,
+///      `aws4-hmac-sha256`, `signature`, and `oauth` take the rest of the
+///      line (or the inside of the quotes).  `cookie` redacts the whole
+///      value.
+///    - a compact JWT (`eyJ….eyJ….…`)
+///    - vendor-prefix tokens from the shared spec table.  The match does not
+///      consume the following separator, and the body after the prefix must
+///      be exact (`Flexible12` at least 12, `AKIA`/`ASIA` exactly 16
+///      `[A-Z0-9]`, `hf_` 30 or more alphanumerics, `npm_` exactly 36)
+///    - a PEM or PGP private-key block
+///
+/// A backslash skips one character, including a multibyte character, so
+/// the index stays on a character boundary.  Nothing here panics on input.
+/// The `regex` crate's engine is linear time.  Known-value replacement is
+/// one Aho-Corasick scan.
+pub fn scrub_secrets_in_text<'a>(text: &'a str, known: &[&str]) -> std::borrow::Cow<'a, str> {
+    let finder = KnownFinder::prepare(known);
+    scrub_secrets_with(text, &finder)
+}
+
+fn scrub_secrets_with<'a>(text: &'a str, finder: &KnownFinder) -> std::borrow::Cow<'a, str> {
+    let with_urls = scrub_urls_in_text(text);
+    let with_known = finder.replace(with_urls.as_ref());
+    let with_patterns = apply_secret_patterns(with_known.as_ref());
+    if with_patterns == text {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(with_patterns)
+    }
+}
+
+/// Run [`scrub_secrets_in_text`] on every string in `value`.
+///
+/// Keys are left alone.  This is the free-text pass for a stored tool
+/// result.  [`scrub_in_place`] still replaces a string only when the whole
+/// value looks like a secret, or when its key is sensitive.
+///
+/// The known-value automaton is built once for the walk.  A build failure
+/// falls back to sequential replacement for every leaf.
+pub fn scrub_text_in_place(value: &mut serde_json::Value, known: &[&str]) {
+    let finder = KnownFinder::prepare(known);
+    scrub_text_with(value, &finder);
+}
+
+fn scrub_text_with(value: &mut serde_json::Value, finder: &KnownFinder) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for child in map.values_mut() {
+                scrub_text_with(child, finder);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                scrub_text_with(item, finder);
+            }
+        }
+        serde_json::Value::String(text) => {
+            let scrubbed = scrub_secrets_with(text, finder);
+            if scrubbed.as_ref() != text {
+                *text = scrubbed.into_owned();
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+struct KnownFinder {
+    secrets: Vec<String>,
+    ac: Option<aho_corasick::AhoCorasick>,
+}
+
+impl KnownFinder {
+    fn prepare(known: &[&str]) -> Self {
+        let mut secrets: Vec<String> = known
+            .iter()
+            .copied()
+            .filter(|secret| secret.len() >= 8 && !REDACTED.contains(secret))
+            .map(str::to_string)
+            .collect();
+        secrets.sort_unstable();
+        secrets.dedup();
+        let ac = if secrets.is_empty() {
+            None
+        } else {
+            aho_corasick::AhoCorasick::new(&secrets).ok()
+        };
+        Self { secrets, ac }
+    }
+
+    fn replace<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.secrets.is_empty() {
+            return std::borrow::Cow::Borrowed(text);
+        }
+        if let Some(ac) = &self.ac {
+            return replace_with_automaton(text, ac);
+        }
+        replace_known_sequential(text, &self.secrets)
+    }
+}
+
+fn replace_with_automaton<'a>(
+    text: &'a str,
+    ac: &aho_corasick::AhoCorasick,
+) -> std::borrow::Cow<'a, str> {
+    let mut spans: Vec<(usize, usize)> = ac
+        .find_overlapping_iter(text)
+        .map(|hit| (hit.start(), hit.end()))
+        .filter(|(start, end)| text.get(*start..*end).is_some_and(|span| span != REDACTED))
+        .collect();
+    if spans.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut() {
+            if start < last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end) in merged {
+        out.push_str(&text[cursor..start]);
+        out.push_str(REDACTED);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    std::borrow::Cow::Owned(out)
+}
+
+fn replace_known_sequential<'a>(text: &'a str, secrets: &[String]) -> std::borrow::Cow<'a, str> {
+    let mut ordered: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    let mut out = std::borrow::Cow::Borrowed(text);
+    for secret in ordered {
+        if secret.is_empty() || !out.as_ref().contains(secret) {
+            continue;
+        }
+        out = std::borrow::Cow::Owned(out.as_ref().replace(secret, REDACTED));
+    }
+    out
+}
+
+struct SecretPatterns {
+    pem: regex::Regex,
+    jwt: regex::Regex,
+    vendor: regex::Regex,
+    /// Longest prefix first. Built once so `redact_vendor` does not sort.
+    vendor_specs: Vec<&'static VendorSpec>,
+    bearer: regex::Regex,
+    /// Key and separator only. The value is read by [`scan_assignment_value`].
+    assignment: regex::Regex,
+    authorization: regex::Regex,
+}
+
+/// An identifier that contains a credential keyword. The closure decides
+/// whether that keyword sits at the end of the key, before `_` / `.` / `-`,
+/// or before a camelCase capital. `pass` only counts when it ends the key,
+/// so `bypass_cache` stays.
+const ASSIGNMENT_KEY: &str = r"[A-Za-z0-9_.-]*?(?:private[-_]?key|access[-_]?key|api[-_]?key|passw(?:or)?d|oldpwd|credentials?|passphrase|secret|token|pwd|pass)[A-Za-z0-9_.-]*";
+
+const HEADER_KEY: &str = r"(?:proxy-)?authorization|set-cookie|x-auth-token|cookie";
+
+const KEYWORD_RE: &str = r"(?i)private[-_]?key|access[-_]?key|api[-_]?key|passw(?:or)?d|oldpwd|credentials?|passphrase|secret|token|pwd|pass";
+
+static SECRET_PATTERNS: std::sync::LazyLock<SecretPatterns> = std::sync::LazyLock::new(|| {
+    let mut vendor_specs: Vec<&VendorSpec> = VENDOR_SPECS.iter().collect();
+    vendor_specs.sort_by_key(|spec| std::cmp::Reverse(spec.prefix.len()));
+    let alts = vendor_specs
+        .iter()
+        .map(|spec| regex::escape(spec.prefix))
+        .collect::<Vec<_>>()
+        .join("|");
+    // The body is checked in `redact_vendor`. The separator after the token
+    // is not consumed, so the next token is still visible.
+    let vendor = regex::Regex::new(&format!(
+        "(?P<bdy>^|[^A-Za-z0-9_-])(?P<tok>(?:{alts})[A-Za-z0-9_-]*)"
+    ))
+    .expect("vendor secret pattern");
+    let quoted_key = format!(
+        r#"(?:(?P<kq1>\\?["'])(?P<key_q>{key})(?P<kq2>\\?["'])|(?P<key_bare>{key}))"#,
+        key = ASSIGNMENT_KEY,
+    );
+    // The value after the separator is scanned in `scan_assignment_value`,
+    // not matched here, so an odd trailing backslash cannot swallow the
+    // next assignment on the line.
+    let assignment = format!(r"(?im){quoted_key}(?P<sep>[ \t]*[:=][ \t]*)");
+    let header_key = format!(
+        r#"(?:(?P<hkq1>\\?["'])(?P<hkey_q>{key})(?P<hkq2>\\?["'])|(?P<hkey_bare>{key}))"#,
+        key = HEADER_KEY,
+    );
+    // `cookie` is its own alternative so `set-cookie` is not split on the
+    // hyphen, and its value runs to the closing quote or the end of the line.
+    let authorization = format!(
+        r#"(?im)(?:(?P<cprefix>^|[^A-Za-z0-9-])(?P<ckq1>\\?["'])?(?P<ckey>cookie)(?P<ckq2>\\?["'])?(?P<csep>[ \t]*[:=][ \t]*)(?:(?P<cvq1>\\?")(?P<cval_dq>(?:[^"\\\n]|\\[^"\n])*)(?P<cvq2>\\?"|$)|(?P<csq1>\\?')(?P<cval_sq>(?:[^'\n]|\\[^'\n])*)(?P<csq2>\\?'|$)|(?P<cline>[^\n]*))|(?P<hprefix>^|[^A-Za-z0-9]){header_key}(?P<hsep>[ \t]*[:=][ \t]*)(?:(?P<hvq1>\\?")(?P<hval_dq>(?:[^"\\\n]|\\[^"\n])*)(?P<hvq2>\\?"|$)|(?P<hsq1>\\?')(?P<hval_sq>(?:[^'\n]|\\[^'\n])*)(?P<hsq2>\\?'|$)|(?P<eol>digest|aws4-hmac-sha256|signature|oauth)\b(?P<eol_rest>[^\n]*)|(?P<scheme>[A-Za-z][A-Za-z-]*)[ \t]+(?P<scheme_tok>[A-Za-z0-9\-._~+/=]+)|(?P<hbare>\[REDACTED\]|[A-Za-z0-9\-._~+/=]+)))"#
+    );
+    SecretPatterns {
+        pem: regex::Regex::new(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$)",
+        )
+        .expect("pem secret pattern"),
+        jwt: regex::Regex::new(r"eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+            .expect("jwt secret pattern"),
+        vendor,
+        vendor_specs,
+        bearer: regex::Regex::new(
+            r"(?i)\b(?P<scheme>bearer|basic)[ \t]+(?P<tok>[A-Za-z0-9\-._~+/]{8,}=*)",
+        )
+        .expect("bearer secret pattern"),
+        assignment: regex::Regex::new(&assignment).expect("assignment secret pattern"),
+        authorization: regex::Regex::new(&authorization).expect("authorization secret pattern"),
+    }
+});
+
+fn apply_secret_patterns(text: &str) -> String {
+    let patterns = &*SECRET_PATTERNS;
+    let text = patterns.pem.replace_all(text, REDACTED);
+    let text = patterns.jwt.replace_all(&text, REDACTED);
+    let text = patterns.vendor.replace_all(&text, redact_vendor);
+    let text = patterns.bearer.replace_all(&text, redact_bearer);
+    let text = scrub_assignments(&text);
+    patterns
+        .authorization
+        .replace_all(&text, redact_authorization)
+        .into_owned()
+}
+
+fn cap<'a>(caps: &'a regex::Captures<'a>, name: &str) -> Option<&'a str> {
+    caps.name(name).map(|m| m.as_str())
+}
+
+fn full_match(caps: &regex::Captures<'_>) -> String {
+    caps.get(0)
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
+}
+
+fn credential_token(token: &str) -> bool {
+    token.len() >= 8
+        && token.bytes().any(|b| {
+            b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-' | b'.' | b'~')
+        })
+}
+
+fn redact_vendor(caps: &regex::Captures<'_>) -> String {
+    let bdy = cap(caps, "bdy").unwrap_or("");
+    let tok = cap(caps, "tok").unwrap_or("");
+    for spec in &SECRET_PATTERNS.vendor_specs {
+        let Some(rest) = tok.strip_prefix(spec.prefix) else {
+            continue;
+        };
+        if vendor_rest_matches(spec.body, rest) {
+            return format!("{bdy}{REDACTED}");
+        }
+    }
+    full_match(caps)
+}
+
+struct KeywordPlace {
+    /// A keyword sits where an assignment is allowed.
+    ok: bool,
+    /// That keyword is the end of the key. All-digit values are secrets
+    /// only in this case (`password=12345678`, not `token_limit=4096`).
+    ends: bool,
+}
+
+fn keyword_place(key: &str) -> KeywordPlace {
+    static KEYWORD: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(KEYWORD_RE).expect("assignment keyword pattern")
+    });
+    let mut place = KeywordPlace {
+        ok: false,
+        ends: false,
+    };
+    for hit in KEYWORD.find_iter(key) {
+        let kw = hit.as_str();
+        let post = &key[hit.end()..];
+        let pre = &key[..hit.start()];
+        let accepted = if kw.eq_ignore_ascii_case("pass") {
+            pass_keyword_ok(pre, post)
+        } else if post.is_empty() {
+            true
+        } else {
+            let b = post.as_bytes()[0];
+            if b == b'_' || b == b'.' || b == b'-' {
+                true
+            } else if b.is_ascii_uppercase() {
+                // CamelCase: `SecretAccessKey`, not `TOKENIZER`.
+                key.as_bytes()
+                    .get(hit.end().wrapping_sub(1))
+                    .is_some_and(|c| c.is_ascii_lowercase())
+            } else {
+                false
+            }
+        };
+        if accepted {
+            place.ok = true;
+            if post.is_empty() {
+                place.ends = true;
+            }
+        }
+    }
+    place
+}
+
+/// `pass` is the whole key, follows `_` / `.` / `-`, or ends an uppercase
+/// key (`PGPASS`). `bypass` / `compass` / `surpass` end in `pass` after a
+/// lowercase letter and stay.
+fn pass_keyword_ok(pre: &str, post: &str) -> bool {
+    let prev = pre.as_bytes().last().copied();
+    let follows_sep = prev.is_some_and(|b| matches!(b, b'_' | b'.' | b'-'));
+    let ends_upper = post.is_empty() && prev.is_some_and(|b| b.is_ascii_uppercase());
+    (pre.is_empty() && post.is_empty()) || follows_sep || ends_upper
+}
+
+fn quote_was_present(token: Option<&str>) -> &str {
+    match token {
+        Some(token) if !token.is_empty() => token,
+        _ => "",
+    }
+}
+
+/// `password=`, `secret=`, `token=`, and the other assignment keywords.
+/// The bearer/basic token class stops at `=`, so the match is the key plus
+/// that separator. Leaving it unchanged lets the assignment pass redact the
+/// value (`Bearer password="..."` must not hide the password).
+fn token_is_keyword_assignment(token: &str) -> bool {
+    let Some(key) = token.strip_suffix('=') else {
+        return false;
+    };
+    if key.is_empty() || key.contains('=') {
+        return false;
+    }
+    let place = keyword_place(key);
+    place.ok && place.ends
+}
+
+fn redact_bearer(caps: &regex::Captures<'_>) -> String {
+    let Some(token) = cap(caps, "tok") else {
+        return full_match(caps);
+    };
+    // Unchanged-match guard: a keyword assignment is not a bearer token.
+    if token_is_keyword_assignment(token) {
+        return full_match(caps);
+    }
+    if !credential_token(token) {
+        return full_match(caps);
+    }
+    let scheme = cap(caps, "scheme").unwrap_or("Bearer");
+    format!("{scheme} [REDACTED]")
+}
+
+fn value_is_status(value: &str) -> bool {
+    if value.is_empty() || value == REDACTED {
+        return true;
+    }
+    let lower = value.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "true"
+            | "false"
+            | "null"
+            | "none"
+            | "required"
+            | "missing"
+            | "expired"
+            | "invalid"
+            | "empty"
+            | "unset"
+            | "not set"
+            | "provided"
+            | "present"
+    )
+}
+
+/// All-digit values are inert only when the keyword does not end the key.
+/// Header paths never call this.
+fn digits_are_inert(value: &str, keyword_ends: bool) -> bool {
+    !keyword_ends && !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn key_is_metadata_suffix(key: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        "_expires_in",
+        "_length",
+        "_count",
+        "_name",
+        "_path",
+        "_file",
+        "_type",
+        "_uri",
+        "_url",
+        "_ttl",
+        "_ref",
+        "_len",
+    ];
+    const CAMEL: &[&str] = &[
+        "ExpiresIn",
+        "Length",
+        "Count",
+        "Name",
+        "Path",
+        "File",
+        "Type",
+        "Uri",
+        "Url",
+        "Ttl",
+        "Ref",
+        "Len",
+    ];
+    let normalised = key.to_ascii_lowercase().replace('-', "_");
+    if SUFFIXES.iter().any(|suffix| normalised.ends_with(suffix)) {
+        return true;
+    }
+    let bytes = key.as_bytes();
+    CAMEL.iter().any(|suffix| {
+        key.ends_with(suffix)
+            && key.len() > suffix.len()
+            && bytes
+                .get(key.len() - suffix.len() - 1)
+                .is_some_and(|b| b.is_ascii_lowercase())
+    })
+}
+
+struct Scanned<'a> {
+    inner: &'a str,
+    open_q: &'a str,
+    close_q: &'a str,
+    consumed: usize,
+}
+
+fn next_char(s: &str, i: usize) -> usize {
+    s[i..]
+        .chars()
+        .next()
+        .map(|ch| i + ch.len_utf8())
+        .unwrap_or(s.len())
+}
+
+fn backslash_run(bytes: &[u8], quote_at: usize) -> usize {
+    let mut count = 0;
+    let mut j = quote_at;
+    while j > 0 && bytes[j - 1] == b'\\' {
+        count += 1;
+        j -= 1;
+    }
+    count
+}
+
+fn is_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+}
+
+fn is_terminator(byte: u8) -> bool {
+    matches!(
+        byte,
+        b' ' | b'\t'
+            | b'\n'
+            | b'\r'
+            | b'&'
+            | b';'
+            | b','
+            | b')'
+            | b'}'
+            | b']'
+            | b':'
+            | b'.'
+            | b'!'
+            | b'?'
+            | b'>'
+            | b'|'
+            | b'\''
+            | b'"'
+    )
+}
+
+/// One forward index walk. No trim, so a long run of spaces is not re-scanned.
+fn skip_spaces(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    i
+}
+
+/// The same skip decision `render_assignment` uses. Closing an outer quote
+/// on an assignment this returns true for leaves the rest of the value behind.
+fn assignment_is_skipped(key: &str, sep: &str, open_q: &str, value: &str) -> bool {
+    let place = keyword_place(key);
+    let bare = open_q.is_empty();
+    let runner_pass = key == "PASS" && sep.contains(':');
+    let bare_token_colon = bare && key.eq_ignore_ascii_case("token") && sep.contains(':');
+    let pwd_path = {
+        let lower = key.to_ascii_lowercase();
+        (lower == "pwd" || lower == "oldpwd") && value.starts_with('/')
+    };
+    !place.ok
+        || runner_pass
+        || value_is_status(value)
+        || digits_are_inert(value, place.ends)
+        || key_is_metadata_suffix(key)
+        || bare_token_colon
+        || pwd_path
+}
+
+/// Whether `render_assignment` would redact this assignment.
+///
+/// `[REDACTED]` is skipped so a second pass does not wrap it again, but it
+/// still closes an outer quote when a real secret under the same key would
+/// have been redacted. The stand-in is not a status word, not all digits,
+/// and not a path, so only the key rules change the answer.
+fn assignment_would_redact(key: &str, sep: &str, open_q: &str, value: &str) -> bool {
+    if value == REDACTED {
+        return !assignment_is_skipped(key, sep, open_q, "secret-value");
+    }
+    !assignment_is_skipped(key, sep, open_q, value)
+}
+
+/// The text after an odd `\"` is an assignment this pass would actually redact.
+fn redacted_assignment_follows(after: &str) -> bool {
+    let bytes = after.as_bytes();
+    let mut i = skip_spaces(bytes, 0);
+    let key_start = i;
+    while i < bytes.len() && is_ident_byte(bytes[i]) {
+        i += 1;
+    }
+    if i == key_start {
+        return false;
+    }
+    let key = &after[key_start..i];
+    let sep_start = i;
+    i = skip_spaces(bytes, i);
+    if i >= bytes.len() || (bytes[i] != b'=' && bytes[i] != b':') {
+        return false;
+    }
+    i = skip_spaces(bytes, i + 1);
+    let sep = &after[sep_start..i];
+    // A non-recursive peek. `scan_assignment_value` would re-enter this scan.
+    let scanned = peek_following_value(&after[i..]);
+    let rest = &after[i + scanned.consumed..];
+    let quote_remains = rest
+        .bytes()
+        .take_while(|byte| *byte != b'\n' && *byte != b'\r')
+        .any(|byte| byte == b'"' || byte == b'\'');
+    let would_redact = assignment_would_redact(key, sep, scanned.open_q, scanned.inner);
+    // A plain peek can stop on the next value's opening quote. The inner
+    // then ends at `=` or `:`, and that assignment sits outside this value.
+    let ate_next_opener = scanned.open_q.len() == 1
+        && scanned
+            .inner
+            .as_bytes()
+            .last()
+            .is_some_and(|byte| *byte == b'=' || *byte == b':');
+    if !scanned.open_q.is_empty() && would_redact && ate_next_opener {
+        return true;
+    }
+    // Only a following assignment this pass would redact closes the value.
+    // `b="hunter2secret"` is not one of those, so the tail stays inside.
+    if !scanned.open_q.is_empty() && !quote_remains && would_redact {
+        return true;
+    }
+    // A bare value uses the same decision. `pwd=[REDACTED]` still closes,
+    // so a second pass does not swallow it into the outer quote.
+    would_redact && !quote_remains
+}
+
+/// Value span for [`redacted_assignment_follows`]. Even quotes close; odd
+/// quotes stay inside. It does not look for a following assignment.
+fn peek_following_value(s: &str) -> Scanned<'_> {
+    let bytes = s.as_bytes();
+    if bytes.first() == Some(&b'\\') && bytes.get(1).is_some_and(|b| *b == b'"' || *b == b'\'') {
+        let quote = bytes[1];
+        let mut i = 2;
+        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == quote {
+                return scanned(s, 2, i, i, i + 2);
+            }
+            if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
+                // One character, not two bytes. `\` + `é` must not land mid-char.
+                i = next_char(s, i + 1);
+                continue;
+            }
+            i = next_char(s, i);
+        }
+        return scanned(s, 2, i, i, i);
+    }
+    if bytes.first().is_some_and(|b| *b == b'"' || *b == b'\'') {
+        let quote = bytes[0];
+        let mut i = 1;
+        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+            if bytes[i] == quote && backslash_run(bytes, i).is_multiple_of(2) {
+                return scanned(s, 1, i, i, i + 1);
+            }
+            i = next_char(s, i);
+        }
+        return scanned(s, 1, i, i, i);
+    }
+    let mut i = 0;
+    while i < bytes.len() && bare_single_ok(bytes[i]) {
+        if s[i..].starts_with(REDACTED) {
+            i += REDACTED.len();
+            continue;
+        }
+        i = next_char(s, i);
+    }
+    Scanned {
+        inner: &s[..i],
+        open_q: "",
+        close_q: "",
+        consumed: i,
+    }
+}
+
+/// Space, tab, newline, or a delimiter. The quote ends a token.
+fn at_token_end(after: &str) -> bool {
+    match after.as_bytes().first() {
+        None => true,
+        Some(&byte) => is_terminator(byte),
+    }
+}
+
+/// `retrying "connection refused"` opens a new token. `Qw":` and
+/// `b"hunter2secret` do not: those quotes belong to the value. A quote
+/// after `"`, `'`, or a non-ASCII byte does not either (`\"\"tail`).
+fn even_quote_is_opener(bytes: &[u8], quote_at: usize) -> bool {
+    let preceded_by_boundary = match quote_at.checked_sub(1).map(|i| bytes[i]) {
+        None => true,
+        Some(b'"' | b'\'') => false,
+        Some(byte) if !byte.is_ascii() => false,
+        Some(byte) => !is_ident_byte(byte),
+    };
+    let followed_by_non_terminator = match bytes.get(quote_at + 1) {
+        Some(&byte) => !is_terminator(byte),
+        None => false,
+    };
+    preceded_by_boundary && followed_by_non_terminator
+}
+
+fn scanned<'a>(
+    s: &'a str,
+    inner_start: usize,
+    inner_end: usize,
+    close_start: usize,
+    close_end: usize,
+) -> Scanned<'a> {
+    Scanned {
+        inner: &s[inner_start..inner_end],
+        open_q: &s[..inner_start],
+        close_q: &s[close_start..close_end],
+        consumed: close_end,
+    }
+}
+
+/// `\"...\"` or `\'...\'`. A trailing `\` at end of line stays in the value.
+fn scan_escaped_quoted(s: &str) -> Option<Scanned<'_>> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'\\' || (bytes[1] != b'"' && bytes[1] != b'\'') {
+        return None;
+    }
+    let quote = bytes[1];
+    let mut i = 2;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            break;
+        }
+        if bytes[i] == b'\\' {
+            if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                return Some(scanned(s, 2, i, i, i + 2));
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
+                // One character, not two bytes. `\` + `é` must not land mid-char.
+                i = next_char(s, i + 1);
+                continue;
+            }
+            i += 1;
+            break;
+        }
+        i = next_char(s, i);
+    }
+    Some(scanned(s, 2, i, i, i))
+}
+
+fn close_at_odd_quote<'a>(s: &'a str, quote_at: usize) -> Scanned<'a> {
+    scanned(s, 1, quote_at - 1, quote_at - 1, quote_at + 1)
+}
+
+fn close_at_even_quote<'a>(s: &'a str, quote_at: usize) -> Scanned<'a> {
+    scanned(s, 1, quote_at, quote_at, quote_at + 1)
+}
+
+/// One forward pass over `"..."` or `'...'`.
+///
+/// An even run of backslashes before a quote closes the value when no
+/// earlier odd quote is still pending. An odd run closes immediately only
+/// when the following assignment would itself be redacted, so
+/// `password="C:\dir\" password="next"` redacts both and bare `token:` does
+/// not cut the value short. A space or punctuation mark after the odd quote
+/// is only a candidate. Each later even quote is then either an opener
+/// (`retrying "connection refused"`, which stops the search) or a closer /
+/// glued quote (`Qw":`, `b"hunter2secret`, `\"\"tail`, which is recorded).
+/// A quote after `"`, `'`, or a non-ASCII byte is a closer. The value
+/// ends at the last recorded quote. With none, the candidate closes
+/// (`password="C:\dir\" user=bob`). With no candidate, a glued `\"tail`
+/// runs to the end of the line.
+fn scan_plain_quoted(s: &str) -> Option<Scanned<'_>> {
+    let bytes = s.as_bytes();
+    let quote = *bytes.first()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let mut i = 1;
+    let mut pending: Option<usize> = None;
+    let mut last_even: Option<usize> = None;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            break;
+        }
+        if bytes[i] == quote {
+            let after = &s[i + 1..];
+            if backslash_run(bytes, i).is_multiple_of(2) {
+                if pending.is_some() {
+                    if even_quote_is_opener(bytes, i) {
+                        break;
+                    }
+                    last_even = Some(i);
+                    i += 1;
+                    continue;
+                }
+                return Some(close_at_even_quote(s, i));
+            }
+            if redacted_assignment_follows(after) {
+                return Some(close_at_odd_quote(s, i));
+            }
+            if pending.is_none() && at_token_end(after) {
+                pending = Some(i);
+            }
+            i += 1;
+            continue;
+        }
+        i = next_char(s, i);
+    }
+    if let Some(quote_at) = last_even {
+        return Some(close_at_even_quote(s, quote_at));
+    }
+    if let Some(quote_at) = pending {
+        return Some(close_at_odd_quote(s, quote_at));
+    }
+    Some(scanned(s, 1, i, i, i))
+}
+
+fn scan_quoted_piece(s: &str) -> Option<Scanned<'_>> {
+    scan_escaped_quoted(s).or_else(|| scan_plain_quoted(s))
+}
+
+fn bare_follower_ok(byte: u8) -> bool {
+    !matches!(
+        byte,
+        b'"' | b'\'' | b' ' | b'\t' | b'\n' | b'&' | b';' | b',' | b')' | b'}' | b']'
+    )
+}
+
+fn bare_single_ok(byte: u8) -> bool {
+    byte != b'\\' && bare_follower_ok(byte)
+}
+
+/// `[REDACTED]`, then `=` or `:` plus a quoted segment, then one character.
+/// `\` stays outside the value when it escapes a quote.
+fn scan_bare_value(s: &str) -> Scanned<'_> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if s[i..].starts_with(REDACTED) {
+            i += REDACTED.len();
+            continue;
+        }
+        if bytes[i] == b'=' || bytes[i] == b':' {
+            if let Some(quoted) = scan_quoted_piece(&s[i + 1..]) {
+                i += 1 + quoted.consumed;
+                continue;
+            }
+        }
+        if bytes[i] == b'\\' {
+            let next = i + 1;
+            if next < bytes.len() && bare_follower_ok(bytes[next]) {
+                i = next_char(s, next);
+                continue;
+            }
+            break;
+        }
+        if is_ident_byte(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let after = skip_spaces(bytes, i);
+            if after < bytes.len()
+                && (bytes[after] == b'=' || bytes[after] == b':')
+                && keyword_place(&s[start..i]).ok
+            {
+                // Keep `password=` and the value after its separator inside
+                // this span. A skipped key (`token:`) is scanned again, so
+                // `token:password= hunter2secret` redacts the secret.
+                i = skip_spaces(bytes, after + 1);
+                if let Some(quoted) = scan_quoted_piece(&s[i..]) {
+                    i += quoted.consumed;
+                }
+                continue;
+            }
+            continue;
+        }
+        if bare_single_ok(bytes[i]) {
+            i = next_char(s, i);
+            continue;
+        }
+        break;
+    }
+    Scanned {
+        inner: &s[..i],
+        open_q: "",
+        close_q: "",
+        consumed: i,
+    }
+}
+
+fn scan_assignment_value(s: &str) -> Scanned<'_> {
+    scan_quoted_piece(s).unwrap_or_else(|| scan_bare_value(s))
+}
+
+fn render_assignment(
+    kq1: &str,
+    key: &str,
+    kq2: &str,
+    sep: &str,
+    open_q: &str,
+    value: &str,
+    close_q: &str,
+) -> String {
+    let skip = assignment_is_skipped(key, sep, open_q, value);
+    let rendered = if skip {
+        scrub_nested_assignments(value)
+    } else {
+        std::borrow::Cow::Borrowed(REDACTED)
+    };
+    format!("{kq1}{key}{kq2}{sep}{open_q}{rendered}{close_q}")
+}
+
+/// Find each assignment key and read its value in one forward pass.
+fn scrub_assignments(text: &str) -> std::borrow::Cow<'_, str> {
+    let re = &SECRET_PATTERNS.assignment;
+    let mut out = String::new();
+    let mut cursor = 0;
+    let mut changed = false;
+    while cursor < text.len() {
+        let Some(caps) = re.captures_at(text, cursor) else {
+            break;
+        };
+        let Some(matched) = caps.get(0) else {
+            break;
+        };
+        if matched.end() <= cursor {
+            let step = text[cursor..]
+                .chars()
+                .next()
+                .map(|ch| ch.len_utf8())
+                .unwrap_or(1);
+            cursor = (cursor + step).min(text.len());
+            continue;
+        }
+        if matched.start() > 0 && text.as_bytes()[matched.start() - 1].is_ascii_alphanumeric() {
+            // The match must not start after an ASCII letter or digit.
+            // `password` still ends the key, so `notpassword=secret` redacts.
+            // `_` is a boundary, so `_password=` and `DB_PASS=` match too.
+            // The bytes we step over still belong in the output
+            // (`password=x a"password"=y` keeps ` a"`).
+            let next = matched.start() + 1;
+            if next > cursor {
+                out.push_str(&text[cursor..next]);
+            }
+            cursor = next;
+            continue;
+        }
+        let Some(key) = cap(&caps, "key_q").or_else(|| cap(&caps, "key_bare")) else {
+            cursor = matched.end();
+            continue;
+        };
+        let scanned = scan_assignment_value(&text[matched.end()..]);
+        let end = matched.end() + scanned.consumed;
+        let sep = cap(&caps, "sep").unwrap_or("");
+        let kq1 = quote_was_present(cap(&caps, "kq1"));
+        let kq2 = quote_was_present(cap(&caps, "kq2"));
+        // The boundary before the key stays in the gap copied above.
+        let rendered = render_assignment(
+            kq1,
+            key,
+            kq2,
+            sep,
+            scanned.open_q,
+            scanned.inner,
+            scanned.close_q,
+        );
+        let original = &text[matched.start()..end];
+        if rendered != original {
+            changed = true;
+        }
+        out.push_str(&text[cursor..matched.start()]);
+        out.push_str(&rendered);
+        cursor = end;
+    }
+    if !changed {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[cursor..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// One extra pass over a skipped value, bounded so a chain of skipped keys
+/// cannot recurse without limit. Each pass scans only the value, which is
+/// shorter than the match that contained it.
+fn scrub_nested_assignments(value: &str) -> std::borrow::Cow<'_, str> {
+    thread_local! {
+        static DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    }
+    struct DepthGuard;
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            DEPTH.with(|cell| cell.set(cell.get().saturating_sub(1)));
+        }
+    }
+    if value.is_empty() {
+        return std::borrow::Cow::Borrowed(value);
+    }
+    // Nine skipped keys still reach an inner assignment. Past that, a value
+    // that still contains an assignment is redacted whole so the tail cannot leak.
+    if DEPTH.with(|cell| cell.get()) >= 9 {
+        if SECRET_PATTERNS.assignment.is_match(value) {
+            return std::borrow::Cow::Borrowed(REDACTED);
+        }
+        return std::borrow::Cow::Borrowed(value);
+    }
+    DEPTH.with(|cell| cell.set(cell.get() + 1));
+    let _guard = DepthGuard;
+    scrub_assignments(value)
+}
+
+fn scheme_is_known(scheme: &str) -> bool {
+    matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "bearer"
+            | "basic"
+            | "token"
+            | "bot"
+            | "ssws"
+            | "apikey"
+            | "key"
+            | "negotiate"
+            | "ntlm"
+            | "aws"
+            | "splunk"
+            | "digest"
+            | "aws4-hmac-sha256"
+            | "signature"
+            | "oauth"
+    )
+}
+
+fn redact_authorization(caps: &regex::Captures<'_>) -> String {
+    if cap(caps, "csep").is_some() {
+        return redact_cookie(caps);
+    }
+    let Some(key) = cap(caps, "hkey_q").or_else(|| cap(caps, "hkey_bare")) else {
+        return full_match(caps);
+    };
+    let sep = cap(caps, "hsep").unwrap_or("");
+    let prefix = cap(caps, "hprefix").unwrap_or("");
+    let kq1 = quote_was_present(cap(caps, "hkq1"));
+    let kq2 = quote_was_present(cap(caps, "hkq2"));
+    let key_src = format!("{kq1}{key}{kq2}");
+    let cookie = key.eq_ignore_ascii_case("cookie");
+    if cap(caps, "hval_dq").is_some() || cap(caps, "hval_sq").is_some() {
+        let value = cap(caps, "hval_dq")
+            .or_else(|| cap(caps, "hval_sq"))
+            .unwrap_or("");
+        if !cookie && value_is_status(value) {
+            return full_match(caps);
+        }
+        let (open_q, close_q) = if cap(caps, "hval_dq").is_some() {
+            (
+                quote_was_present(cap(caps, "hvq1")),
+                quote_was_present(cap(caps, "hvq2")),
+            )
+        } else {
+            (
+                quote_was_present(cap(caps, "hsq1")),
+                quote_was_present(cap(caps, "hsq2")),
+            )
+        };
+        return format!("{prefix}{key_src}{sep}{open_q}{REDACTED}{close_q}");
+    }
+    if cap(caps, "eol").is_some() {
+        return format!("{prefix}{key_src}{sep}{REDACTED}");
+    }
+    if let Some(token) = cap(caps, "scheme_tok") {
+        let scheme = cap(caps, "scheme").unwrap_or("");
+        // Same unchanged-match guard as `redact_bearer`: `password=` is an
+        // assignment, not the scheme token.
+        if token_is_keyword_assignment(token) {
+            return full_match(caps);
+        }
+        if !scheme_is_known(scheme) && !credential_token(token) {
+            return full_match(caps);
+        }
+        if value_is_status(token) && !scheme_is_known(scheme) {
+            return full_match(caps);
+        }
+        return format!("{prefix}{key_src}{sep}{scheme} [REDACTED]");
+    }
+    if let Some(value) = cap(caps, "hbare") {
+        if value == REDACTED || (!cookie && (value_is_status(value) || !credential_token(value))) {
+            return full_match(caps);
+        }
+        if cookie || credential_token(value) || value == REDACTED {
+            return format!("{prefix}{key_src}{sep}{REDACTED}");
+        }
+    }
+    full_match(caps)
+}
+
+fn redact_cookie(caps: &regex::Captures<'_>) -> String {
+    let prefix = cap(caps, "cprefix").unwrap_or("");
+    let kq1 = quote_was_present(cap(caps, "ckq1"));
+    let kq2 = quote_was_present(cap(caps, "ckq2"));
+    let sep = cap(caps, "csep").unwrap_or("");
+    let (open_q, close_q) = if cap(caps, "cval_dq").is_some() {
+        (
+            quote_was_present(cap(caps, "cvq1")),
+            quote_was_present(cap(caps, "cvq2")),
+        )
+    } else if cap(caps, "cval_sq").is_some() {
+        (
+            quote_was_present(cap(caps, "csq1")),
+            quote_was_present(cap(caps, "csq2")),
+        )
+    } else {
+        ("", "")
+    };
+    let key = cap(caps, "ckey").unwrap_or("cookie");
+    format!("{prefix}{kq1}{key}{kq2}{sep}{open_q}{REDACTED}{close_q}")
 }
 
 /// Owned reqwest error whose `Display` and `Debug` omit the request URL.
@@ -1371,5 +2639,1171 @@ mod tests {
         let chain = error_chain_for_log(wrapped.as_ref());
         assert!(chain.contains("emit failed"));
         assert!(!chain.contains("pass") && !chain.contains("token=t"));
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_probe_leaks_and_keeps_surrounding_text() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3In0.abcd1234efgh";
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIBogIBAAJB\n-----END RSA PRIVATE KEY-----";
+        let text = format!(
+            "login password=hunter2 then Bearer abcdef123456 and Authorization: Basic dXNlcjpwYXNzd29yZA== plus sk-ant-1234567890abcdef jwt {jwt} pem {pem} known SUPERSECRET"
+        );
+        assert_eq!(
+            scrub_secrets_in_text(&text, &["SUPERSECRET"]).as_ref(),
+            "login password=[REDACTED] then Bearer [REDACTED] and Authorization: Basic [REDACTED] plus [REDACTED] jwt [REDACTED] pem [REDACTED] known [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_each_assignment_key() {
+        for key in [
+            "password",
+            "passwd",
+            "pwd",
+            "token",
+            "access_token",
+            "api_key",
+            "apikey",
+            "secret",
+            "client_secret",
+            "client-secret",
+            "api-key",
+            "PASSWORD",
+        ] {
+            let text = format!("use {key}=hunter2 now");
+            assert_eq!(
+                scrub_secrets_in_text(&text, &[]).as_ref(),
+                format!("use {key}=[REDACTED] now")
+            );
+        }
+        let spaced = scrub_secrets_in_text("password = hunter2 now", &[]);
+        assert_eq!(spaced, "password = [REDACTED] now");
+        let quoted = scrub_secrets_in_text("password=\"hunter2\" ok", &[]);
+        assert_eq!(quoted, "password=\"[REDACTED]\" ok");
+        let cut = scrub_secrets_in_text("password=hunter2&x=1;pwd=abcdef,tail", &[]);
+        assert_eq!(cut, "password=[REDACTED]&x=1;pwd=[REDACTED],tail");
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_bearer_basic_and_authorization() {
+        let bearer = scrub_secrets_in_text("mid Bearer abcdef123456 end", &[]);
+        assert_eq!(bearer, "mid Bearer [REDACTED] end");
+        let basic = scrub_secrets_in_text("mid Basic dXNlcjpwYXNzd29yZA== end", &[]);
+        assert_eq!(basic, "mid Basic [REDACTED] end");
+        let lower = scrub_secrets_in_text("mid bearer abcdef123456 end", &[]);
+        assert_eq!(lower, "mid bearer [REDACTED] end");
+        let header = scrub_secrets_in_text(
+            "prefix Authorization: Basic dXNlcjpwYXNzd29yZA== suffix",
+            &[],
+        );
+        assert_eq!(header, "prefix Authorization: Basic [REDACTED] suffix");
+        let raw = scrub_secrets_in_text("prefix authorization: rawtoken12345678 suffix", &[]);
+        assert_eq!(raw, "prefix authorization: [REDACTED] suffix");
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_jwt_pem_and_vendor_prefixes() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3In0.abcd1234efgh";
+        let jwt_text = format!("header {jwt} trailer");
+        let jwt_out = scrub_secrets_in_text(&jwt_text, &[]);
+        assert_eq!(jwt_out, "header [REDACTED] trailer");
+
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----";
+        let pem_text = format!("key {pem} end");
+        let pem_out = scrub_secrets_in_text(&pem_text, &[]);
+        assert_eq!(pem_out, "key [REDACTED] end");
+        assert_eq!(
+            scrub_secrets_in_text("key -----BEGIN PRIVATE KEY-----\nMIIBogIBAAJB still", &[])
+                .as_ref(),
+            "key [REDACTED]"
+        );
+
+        for token in [
+            "sk-ant-1234567890abcdef",
+            "sk-1234567890abcdef",
+            "ghp_16C7e42F292c6912E7710c838347Ae178B4a",
+            "gho_16C7e42F292c6912E7710c838347Ae178B4a",
+            "github_pat_11AAAAAAA0123456789abcdef",
+            "xoxb-12345-67890-abcdefghijklmnop",
+            "xoxp-12345-67890-abcdefghijklmnop",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AIzaSyA1234567890abcdef",
+            "ya29.a0AfH6SMB1234567890ab",
+        ] {
+            assert_eq!(
+                scrub_secrets_in_text(&format!("before {token} after"), &[]).as_ref(),
+                "before [REDACTED] after",
+                "{token}"
+            );
+        }
+        // Under the 12-character run, or glued to a word, the prefix is not a token.
+        assert_eq!(
+            scrub_secrets_in_text("code sk-short end", &[]).as_ref(),
+            "code sk-short end"
+        );
+        let glued = "notsk-ant-1234567890abcdef";
+        assert_eq!(scrub_secrets_in_text(glued, &[]).as_ref(), glued);
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_known_values_longest_first() {
+        let text = "saw SHORTSECRET and SHORTSECRET-LONGER-VALUE end";
+        let out = scrub_secrets_in_text(text, &["SHORTSECRET", "SHORTSECRET-LONGER-VALUE"]);
+        assert_eq!(out, "saw [REDACTED] and [REDACTED] end");
+        let repeated = scrub_secrets_in_text(
+            "supersecretvalue then supersecretvalue",
+            &["supersecretvalue"],
+        );
+        assert_eq!(repeated, "[REDACTED] then [REDACTED]");
+        // A URL with userinfo is still rewritten, and the password is not echoed.
+        let url = scrub_secrets_in_text("dial http://u:s3cret@h.example/z now", &[]);
+        assert_eq!(url, "dial http://*** now");
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_leaves_harmless_words() {
+        for sample in [
+            "token count=5",
+            "password reset failed",
+            "the bearer of bad news",
+            "secret handshake",
+            "short",
+            "",
+        ] {
+            assert_eq!(
+                scrub_secrets_in_text(sample, &[]).as_ref(),
+                sample,
+                "{sample}"
+            );
+        }
+        // Shorter than 8 bytes: not treated as a known secret.
+        assert_eq!(
+            scrub_secrets_in_text("hunter2", &["hunter2"]).as_ref(),
+            "hunter2"
+        );
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_is_linear_on_adversarial_input() {
+        // Near-misses: a vendor run one character short, a two-segment JWT,
+        // a Bearer token under 8 bytes, and the harmless phrases that must
+        // not be rewritten. A backtracking engine is quadratic on this shape.
+        let near = "sk-abc1234567 eyJaaaa.bbbb Bearer abcdef1 token count=5 password reset failed tokenizer=\"aaaa\" tokenizer=[REDACTED] ";
+        let mut blob = String::with_capacity(220_000);
+        let mut repeats = 0;
+        while blob.len() < 200_000 {
+            blob.push_str(near);
+            repeats += 1;
+        }
+        let tail = "TAIL password=hunter2 Bearer abcdef123456 sk-ant-1234567890abcdef";
+        blob.push_str(tail);
+        assert!(blob.len() >= 200_000);
+
+        let started = std::time::Instant::now();
+        let out = scrub_secrets_in_text(&blob, &[]);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "adversarial scrub took {elapsed:?} for {} bytes",
+            blob.len()
+        );
+        let expect = format!(
+            "{}TAIL password=[REDACTED] Bearer [REDACTED] [REDACTED]",
+            near.repeat(repeats)
+        );
+        assert_eq!(out.as_ref(), expect);
+    }
+
+    #[test]
+    fn error_for_log_redacts_embedded_secrets() {
+        let err = std::io::Error::other("connect failed password=hunter2 Bearer abcdef123456");
+        assert_eq!(
+            error_for_log(&err),
+            "connect failed password=[REDACTED] Bearer [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn error_chain_for_log_with_redacts_known_values() {
+        let err = std::io::Error::other("rejected supersecretvalue password=hunter2");
+        assert_eq!(
+            error_chain_for_log_with(&err, &["supersecretvalue"]),
+            "rejected [REDACTED] password=[REDACTED]"
+        );
+        // Patterns only on the no-known path still catch the assignment.
+        assert_eq!(
+            error_chain_for_log(&err),
+            "rejected supersecretvalue password=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_quoted_colon_and_json_assignments() {
+        let cases = [
+            ("password='hunter2'", "password='[REDACTED]'"),
+            ("password='my secret pass'", "password='[REDACTED]'"),
+            ("password=\"abc def\"", "password=\"[REDACTED]\""),
+            (
+                "{\"password\": \"hunter2\"}",
+                "{\"password\": \"[REDACTED]\"}",
+            ),
+            (
+                "{'client_secret': 'abc123def456'}",
+                "{'client_secret': '[REDACTED]'}",
+            ),
+            (
+                "Config { password: \"hunter2\" }",
+                "Config { password: \"[REDACTED]\" }",
+            ),
+            ("password: hunter2", "password: [REDACTED]"),
+            (
+                "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI",
+                "AWS_SECRET_ACCESS_KEY=[REDACTED]",
+            ),
+            ("secret_key=abcdef123456", "secret_key=[REDACTED]"),
+            ("private_key=abcdef123456", "private_key=[REDACTED]"),
+            ("x-api-key: abcdef123456", "x-api-key: [REDACTED]"),
+        ];
+        for (raw, expect) in cases {
+            assert_eq!(scrub_secrets_in_text(raw, &[]).as_ref(), expect, "{raw}");
+        }
+        let lines = scrub_secrets_in_text("password='hunter2'\nsecret: \"other secret\"", &[]);
+        assert_eq!(lines, "password='[REDACTED]'\nsecret: \"[REDACTED]\"");
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_skips_inert_assignment_values_and_plain_words() {
+        for sample in [
+            "password=true",
+            "password=\"\"",
+            "secret_name=hunter2",
+            "token_type=access",
+            "password_file=/tmp/secret",
+            "pwd=/tmp/hunter2",
+            "oldpwd=/home/hunter2",
+            "unexpected token: }",
+            "tokenizer=abcdef123456",
+            "secretary=abcdef123456",
+            "passwords_reset=abcdef123456",
+            "token_limit=4096",
+            "secret_version=3",
+            "bypass=hunter2",
+            "compass=hunter2",
+            "surpass=hunter2",
+            "trespass=hunter2",
+            "repass=hunter2",
+            "PASS: hunter2",
+            "--- PASS: hunter2",
+            "TOKENIZER=hunter2",
+            "secretName=hunter2",
+            "tokenType=access",
+            "secretRef=hunter2",
+            "basic authentication failed badly",
+            "authorization: required",
+            "authorization failed",
+            "the bearer of bad news",
+        ] {
+            assert_eq!(
+                scrub_secrets_in_text(sample, &[]).as_ref(),
+                sample,
+                "{sample}"
+            );
+        }
+        assert_eq!(
+            scrub_secrets_in_text("pwd=hunter2", &[]).as_ref(),
+            "pwd=[REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets_in_text("Bearer abcdef123456\"}", &[]).as_ref(),
+            "Bearer [REDACTED]\"}"
+        );
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_authorization_cookie_and_digest() {
+        assert_eq!(
+            scrub_secrets_in_text("Authorization: Token abcdef123456 next", &[]).as_ref(),
+            "Authorization: Token [REDACTED] next"
+        );
+        assert_eq!(
+            scrub_secrets_in_text(
+                "Authorization: Digest username=\"bob\", response=\"abcdef123456\"",
+                &[],
+            )
+            .as_ref(),
+            "Authorization: [REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets_in_text("{\"authorization\": \"Token abcdef123456\"}", &[]).as_ref(),
+            "{\"authorization\": \"[REDACTED]\"}"
+        );
+        assert_eq!(
+            scrub_secrets_in_text("cookie: session=abcdef123456", &[]).as_ref(),
+            "cookie: [REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets_in_text("set-cookie: sid=abcdef123456; Path=/", &[]).as_ref(),
+            "set-cookie: [REDACTED]; Path=/"
+        );
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_vendor_boundary_covers_wrappers() {
+        let token = "sk-ant-1234567890abcdef";
+        for wrapped in [
+            format!("({token})"),
+            format!("[{token}]"),
+            format!("{{{token}}}"),
+            format!("<{token}>"),
+            format!("`{token}`"),
+            format!(";{token};"),
+            format!("/{token}"),
+        ] {
+            assert_eq!(
+                scrub_secrets_in_text(&wrapped, &[]).as_ref(),
+                wrapped.replace(token, "[REDACTED]"),
+                "{wrapped}"
+            );
+        }
+        let ghp = "ghp_16C7e42F292c6912E7710c838347Ae178B4a";
+        assert_eq!(
+            scrub_secrets_in_text(&format!("[/{ghp}]"), &[]).as_ref(),
+            "[/[REDACTED]]"
+        );
+        let glued = "notsk-ant-1234567890abcdef";
+        assert_eq!(scrub_secrets_in_text(glued, &[]).as_ref(), glued);
+        assert!(looks_like_secret_value(&format!("({token})")));
+        assert!(!looks_like_secret_value(glued));
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_pgp_and_added_vendor_prefixes() {
+        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----\nversion: 1\n-----END PGP PRIVATE KEY BLOCK-----";
+        let text = format!("armored {pgp} done");
+        let out = scrub_secrets_in_text(&text, &[]);
+        assert_eq!(out, "armored [REDACTED] done");
+        for token in [
+            "sk_live_1234567890abcdef",
+            "rk_live_1234567890abcdef",
+            "glpat-1234567890abcdef",
+            "xapp-1234567890abcdef",
+            "hf_abcdefghijklmnopqrstuvwxyz1234",
+            "npm_abcdefghijklmnopqrstuvwxyz0123456789",
+            "ASIAIOSFODNN7EXAMPLE",
+        ] {
+            let raw = format!("see {token} here");
+            let out = scrub_secrets_in_text(&raw, &[]);
+            assert_eq!(out, "see [REDACTED] here", "{token}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_scrubs_urls_before_known_values() {
+        assert_eq!(
+            scrub_secrets_in_text(
+                "see https://files.example/a?sig=sekret99 now",
+                &["https://files.example/a"],
+            )
+            .as_ref(),
+            "see https://files.example/*** now"
+        );
+    }
+
+    #[test]
+    fn scrub_text_in_place_redacts_every_string() {
+        let mut value = serde_json::json!({
+            "summary": "failed password=hunter2",
+            "detail": "supersecretvalue",
+            "nested": ["keep", "password: hunter2"],
+            "count": 2
+        });
+        scrub_text_in_place(&mut value, &["supersecretvalue"]);
+        assert_eq!(value["summary"], "failed password=[REDACTED]");
+        assert_eq!(value["detail"], "[REDACTED]");
+        assert_eq!(value["nested"][0], "keep");
+        assert_eq!(value["nested"][1], "password: [REDACTED]");
+        assert_eq!(value["count"], 2);
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_assignments_inside_quotes() {
+        let cases = [
+            (r#""password=hunter2secret""#, r#""password=[REDACTED]""#),
+            (
+                "stderr: 'password=hunter2secret'",
+                "stderr: 'password=[REDACTED]'",
+            ),
+            (r#""token=abcdef123456""#, r#""token=[REDACTED]""#),
+            (
+                r#"failed: \"password=hunter2secret\""#,
+                r#"failed: \"password=[REDACTED]\""#,
+            ),
+            (
+                r#"{\"password\":\"hunter2secret\"}"#,
+                r#"{\"password\":\"[REDACTED]\"}"#,
+            ),
+            ("password=\"unterminated secret", "password=\"[REDACTED]"),
+        ];
+        for (raw, expect) in cases {
+            assert_eq!(scrub_secrets_in_text(raw, &[]).as_ref(), expect, "{raw}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_is_idempotent_and_keeps_one_marker() {
+        let ghp = "ghp_16C7e42F292c6912E7710c838347Ae178B4a";
+        let samples = [
+            "api_key=sk-ant-1234567890abcdef".to_string(),
+            "password=hunter2".to_string(),
+            "Authorization: Basic dXNlcjpwYXNzd29yZA==".to_string(),
+            "password=[REDACTED]".to_string(),
+            "keys: sk-ant-1234567890abcdef ghp_16C7e42F292c6912E7710c838347Ae178B4a".to_string(),
+            "sk-ant-1234567890abcdef\nghp_16C7e42F292c6912E7710c838347Ae178B4a".to_string(),
+            "AKIAIOSFODNN7EXAMPLE,ASIAIOSFODNN7EXAMPLE".to_string(),
+            "secret_name: password=hunter2".to_string(),
+            "token: password=hunter2".to_string(),
+            "token_uri=/oauth?client_secret=abc12345".to_string(),
+            "tokenizer: password=[REDACTED]".to_string(),
+            "token: [password=hunter2]".to_string(),
+            "secret_name: password=\"hunter2secret\"".to_string(),
+            "token: password=\"hunter2\"".to_string(),
+            "secret_name: password=\\\"hunter2secret\\\"".to_string(),
+            "token_uri=/oauth?client_secret=\"abc12345\"".to_string(),
+            "credentials: password=\"hunter2\"".to_string(),
+            format!("credentials=user:{ghp}"),
+            "password=\"C:\\dir\\\" user=bob".to_string(),
+            "password=\"C:\\dir\\\" password=\\\"hunter2secret\\\"".to_string(),
+            "password=\"hunter2\\\"tail".to_string(),
+            "token_type: Bearer password=\\\"hunter2secret\\\"".to_string(),
+            "auth: Basic password=hunter2secret".to_string(),
+        ];
+        for sample in samples {
+            let once = scrub_secrets_in_text(&sample, &[]).into_owned();
+            let twice = scrub_secrets_in_text(&once, &[]).into_owned();
+            let thrice = scrub_secrets_in_text(&twice, &[]);
+            assert_eq!(twice, once, "{sample}");
+            assert_eq!(thrice.as_ref(), once, "{sample}");
+        }
+        assert_eq!(
+            scrub_secrets_in_text("api_key=sk-ant-1234567890abcdef", &[]).as_ref(),
+            "api_key=[REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets_in_text("password=supersecretvalue", &["supersecretvalue"]).as_ref(),
+            "password=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_glued_and_camel_case_keys() {
+        let cases = [
+            ("PGPASSWORD=hunter2", "PGPASSWORD=[REDACTED]"),
+            ("DB_PASS=hunter2", "DB_PASS=[REDACTED]"),
+            ("SecretAccessKey=hunter2", "SecretAccessKey=[REDACTED]"),
+            ("SessionToken=hunter2", "SessionToken=[REDACTED]"),
+            ("clientSecret=hunter2", "clientSecret=[REDACTED]"),
+            ("accessToken=hunter2", "accessToken=[REDACTED]"),
+        ];
+        for (raw, expect) in cases {
+            assert_eq!(scrub_secrets_in_text(raw, &[]).as_ref(), expect, "{raw}");
+        }
+        for sample in [
+            "tokenizer=abcdef123456",
+            "secretary=abcdef123456",
+            "passwords_reset=abcdef123456",
+            "bypass_cache=abcdef123456",
+        ] {
+            assert_eq!(scrub_secrets_in_text(sample, &[]).as_ref(), sample);
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_known_authorization_schemes() {
+        let cases = [
+            (
+                "Authorization: SSWS abcdef123456",
+                "Authorization: SSWS [REDACTED]",
+            ),
+            (
+                "Authorization: Bot abcdef123456",
+                "Authorization: Bot [REDACTED]",
+            ),
+            (
+                "Authorization: ApiKey abcdef123456",
+                "Authorization: ApiKey [REDACTED]",
+            ),
+            (
+                "Authorization: Negotiate abcdef123456",
+                "Authorization: Negotiate [REDACTED]",
+            ),
+            (
+                "Authorization: NTLM abcdef123456",
+                "Authorization: NTLM [REDACTED]",
+            ),
+            (
+                "Authorization: AWS abcdef123456",
+                "Authorization: AWS [REDACTED]",
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNz",
+                "Authorization: Basic [REDACTED]",
+            ),
+            ("authorization: required", "authorization: required"),
+            ("authorization failed", "authorization failed"),
+            ("password=required", "password=required"),
+            ("password=\"not set\"", "password=\"not set\""),
+        ];
+        for (raw, expect) in cases {
+            assert_eq!(scrub_secrets_in_text(raw, &[]).as_ref(), expect, "{raw}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_vendor_bodies_do_not_eat_identifiers() {
+        assert_eq!(
+            scrub_secrets_in_text("Traceback hf_hub_download failed", &[]).as_ref(),
+            "Traceback hf_hub_download failed"
+        );
+        assert_eq!(
+            scrub_secrets_in_text("npm_lifecycle_event=build", &[]).as_ref(),
+            "npm_lifecycle_event=build"
+        );
+        assert_eq!(
+            scrub_secrets_in_text("region ASIA_PACIFIC_JAPAN", &[]).as_ref(),
+            "region ASIA_PACIFIC_JAPAN"
+        );
+        assert!(!looks_like_secret_value("hf_hub_download"));
+        assert!(!looks_like_secret_value("npm_lifecycle_event"));
+        assert!(!looks_like_secret_value("ASIA_PACIFIC_JAPAN"));
+        assert!(looks_like_secret_value("ASIAIOSFODNN7EXAMPLE"));
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_adjacent_vendor_tokens() {
+        let sk = "sk-ant-1234567890abcdef";
+        let ghp = "ghp_16C7e42F292c6912E7710c838347Ae178B4a";
+        let akia = "AKIAIOSFODNN7EXAMPLE";
+        let asia = "ASIAIOSFODNN7EXAMPLE";
+        assert_eq!(
+            scrub_secrets_in_text(&format!("keys: {sk} {ghp}"), &[]).as_ref(),
+            "keys: [REDACTED] [REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets_in_text(&format!("{sk}\n{ghp}"), &[]).as_ref(),
+            "[REDACTED]\n[REDACTED]"
+        );
+        assert_eq!(
+            scrub_secrets_in_text(&format!("{akia},{asia}"), &[]).as_ref(),
+            "[REDACTED],[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_numeric_passwords_and_nested_assignments() {
+        let cases = [
+            ("password=12345", "password=[REDACTED]"),
+            ("password=12345678", "password=[REDACTED]"),
+            ("PGPASSWORD=20240101", "PGPASSWORD=[REDACTED]"),
+            (
+                "{\"password\": \"123456\"}",
+                "{\"password\": \"[REDACTED]\"}",
+            ),
+            ("api_key=12345678901234", "api_key=[REDACTED]"),
+            ("DB_PASS=hunter2", "DB_PASS=[REDACTED]"),
+            ("PGPASS=hunter2", "PGPASS=[REDACTED]"),
+            ("pass=hunter2", "pass=[REDACTED]"),
+            (
+                "secret_name: password=hunter2",
+                "secret_name: password=[REDACTED]",
+            ),
+            ("token: password=hunter2", "token: password=[REDACTED]"),
+            (
+                "tokenizer: \"x password=hunter2\"",
+                "tokenizer: \"x password=[REDACTED]\"",
+            ),
+            ("password=\"a\\\"b\" end", "password=\"[REDACTED]\" end"),
+            ("password=abc\\def", "password=[REDACTED]"),
+            ("password=\"unterminated\\", "password=\"[REDACTED]"),
+            ("x-auth-token: 12345678", "x-auth-token: [REDACTED]"),
+        ];
+        for (raw, expect) in cases {
+            assert_eq!(scrub_secrets_in_text(raw, &[]).as_ref(), expect, "{raw}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_nested_quoted_values_without_growing_markers() {
+        let ghp = "ghp_16C7e42F292c6912E7710c838347Ae178B4a";
+        let creds = format!("credentials=user:{ghp}");
+        let cases = [
+            (
+                "secret_name: password=\"hunter2secret\" tail",
+                "secret_name: password=\"[REDACTED]\" tail",
+            ),
+            (
+                "secret_name: password='hunter2secret' tail",
+                "secret_name: password='[REDACTED]' tail",
+            ),
+            (
+                "secret_name: password=\\\"hunter2secret\\\" tail",
+                "secret_name: password=\\\"[REDACTED]\\\" tail",
+            ),
+            (
+                "token_uri=/oauth?client_secret=\"abc12345\"",
+                "token_uri=/oauth?client_secret=\"[REDACTED]\"",
+            ),
+            (
+                "token: password=\"hunter2\"",
+                "token: password=\"[REDACTED]\"",
+            ),
+            (
+                "credentials: password=\"hunter2\"",
+                "credentials: [REDACTED]",
+            ),
+            (creds.as_str(), "credentials=[REDACTED]"),
+            (
+                "password=\"C:\\dir\\\" user=bob",
+                "password=\"[REDACTED]\\\" user=bob",
+            ),
+        ];
+        for (raw, expect) in cases {
+            assert_eq!(scrub_secrets_in_text(raw, &[]).as_ref(), expect, "{raw}");
+        }
+        for n in 1..=9 {
+            let mut raw = "password=\"hunter2secret\"".to_string();
+            for _ in 0..n {
+                raw = format!("secret_name: {raw}");
+            }
+            let out = scrub_secrets_in_text(&raw, &[]);
+            assert!(
+                !out.contains("hunter2secret"),
+                "{n} secret_name wrappers leaked: {out}"
+            );
+        }
+        for sample in [
+            "secret_name: [REDACTED]] x",
+            "secret_name: db-creds",
+            "token_limit=4096",
+            "tokenizer: enabled",
+        ] {
+            assert_eq!(scrub_secrets_in_text(sample, &[]).as_ref(), sample);
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_the_password_after_an_odd_backslash() {
+        let cases = [
+            (
+                "password=\"C:\\dir\\\" password=\\\"hunter2secret\\\"",
+                "password=\"[REDACTED]\\\" password=\\\"[REDACTED]\\\"",
+            ),
+            (
+                "password=\"C:\\dir\\\\\\\" password=\\\"hunter2secret\\\"",
+                "password=\"[REDACTED]\\\" password=\\\"[REDACTED]\\\"",
+            ),
+            (
+                "password=\"a\\\"password=\"hunter2secret\"",
+                "password=\"[REDACTED]\\\"password=\"[REDACTED]\"",
+            ),
+            ("password=\"hunter2\\\"tail", "password=\"[REDACTED]"),
+            ("password=\"hunter2\\\"tail more", "password=\"[REDACTED]"),
+            (
+                "token_type: Bearer password=\\\"hunter2secret\\\"",
+                "token_type: Bearer password=\\\"[REDACTED]\\\"",
+            ),
+            (
+                "auth: Basic password=hunter2secret",
+                "auth: Basic password=[REDACTED]",
+            ),
+            (
+                "auth: Basic secret=hunter2secret",
+                "auth: Basic secret=[REDACTED]",
+            ),
+            (
+                "token_type: Bearer token=hunter2secret",
+                "token_type: Bearer token=[REDACTED]",
+            ),
+        ];
+        for (raw, expect) in cases {
+            let once = scrub_secrets_in_text(raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+        for n in 1..=9 {
+            let mut raw = "password=\"hunter2secret\"".to_string();
+            for _ in 0..n {
+                raw = format!("secret_name:{raw}");
+            }
+            let out = scrub_secrets_in_text(&raw, &[]);
+            assert!(
+                !out.contains("hunter2secret"),
+                "{n} glued secret_name wrappers leaked: {out}"
+            );
+        }
+        let unit = "password=\"a\\\"";
+        let copies = 12_000;
+        let blob = unit.repeat(copies);
+        assert!(blob.len() >= 150_000);
+        let started = std::time::Instant::now();
+        let out = scrub_secrets_in_text(&blob, &[]);
+        let elapsed = started.elapsed();
+        // A loose ceiling, not a benchmark. Quadratic rescans of this chain
+        // blow past it; a linear scan on a quiet or busy runner does not.
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "glued quote chain took {elapsed:?} for {} bytes",
+            blob.len()
+        );
+        assert!(!out.contains("=\"a"));
+        assert_eq!(out.matches(REDACTED).count(), copies);
+        assert_eq!(scrub_secrets_in_text(&out, &[]).as_ref(), out.as_ref());
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_keeps_escaped_quotes_inside_the_value() {
+        let cases = [
+            (
+                "password=\"a \\\" b \\\" hunter2secret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "secret=\"foo \\\"bar\\\" hunter2secret\"",
+                "secret=\"[REDACTED]\"",
+            ),
+            (
+                "api_key=\"x \\\"y\\\" hunter2secret\" tail",
+                "api_key=\"[REDACTED]\" tail",
+            ),
+            (
+                "{\"password\":\"a \\\"b\\\" hunter2secret\"}",
+                "{\"password\":\"[REDACTED]\"}",
+            ),
+            ("password=\"Ab3\\\",xYz9Qw\"", "password=\"[REDACTED]\""),
+            (
+                "credentials=\"{\\\"name\\\": \\\"x\\\", \\\"conn\\\": \\\"AccountName=a;AccountKey=hunter2secret\\\"}\"",
+                "credentials=\"[REDACTED]\"",
+            ),
+        ];
+        for (raw, expect) in cases {
+            let once = scrub_secrets_in_text(raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert!(!once.contains("hunter2secret"), "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_closes_at_the_last_even_quote() {
+        let leaked = "xYz9Qw";
+        let tails = [":", ".", "!", "?", ">", "|", "'"];
+        for tail in tails {
+            let raw = format!("password=\"Ab3\\\" {leaked}\"{tail} next");
+            let expect = format!("password=\"[REDACTED]\"{tail} next");
+            let once = scrub_secrets_in_text(&raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert!(!once.contains(leaked), "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+        let cases = [
+            (
+                "password=\"Ab3\\\" xYz9Qw\": connection refused",
+                "password=\"[REDACTED]\": connection refused",
+            ),
+            (
+                "password=\"Ab3\\\" xYz9Qw\"\r\nnext",
+                "password=\"[REDACTED]\"\r\nnext",
+            ),
+            ("'password=\"Ab3\\\" xYz9Qw\"'", "'password=\"[REDACTED]\"'"),
+            (
+                "password=\"a \\\" b\"hunter2secret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+        ];
+        for (raw, expect) in cases {
+            let once = scrub_secrets_in_text(raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_does_not_stop_inside_a_quoted_assignment() {
+        let cases = [
+            (
+                "credentials=\"{\\\"id\\\": \\\"svc\\\", \\\"key\\\": \\\"AbCdSecretValue\\\", \\\"dsn\\\": \\\"host=db password=pw\\\"}\"",
+                "credentials=\"[REDACTED]\"",
+            ),
+            (
+                "password=\"a \\\" b, token: hunter2secret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "password=\"a \\\" token: hunter2secret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "password=\"C:\\dir\\\" retrying \"connection refused\"",
+                "password=\"[REDACTED]\\\" retrying \"connection refused\"",
+            ),
+        ];
+        for (raw, expect) in cases {
+            let once = scrub_secrets_in_text(raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert!(!once.contains("AbCdSecretValue"), "{raw}");
+            assert!(!once.contains("hunter2secret"), "{raw}");
+            assert!(!once.contains("password=pw"), "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+        let mut spaced = String::from("password=\"a\\\" ");
+        spaced.extend(std::iter::repeat_n(' ', 400_000));
+        spaced.push_str("x\"");
+        let started = std::time::Instant::now();
+        let out = scrub_secrets_in_text(&spaced, &[]);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "whitespace run took {elapsed:?}"
+        );
+        assert_eq!(out.as_ref(), "password=\"[REDACTED]\"");
+        assert_eq!(scrub_secrets_in_text(&out, &[]).as_ref(), out.as_ref());
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_keeps_inert_assignments_inside_the_quote() {
+        let inners = [
+            "password=true",
+            "password=false",
+            "secret=null",
+            "password=1234",
+            "pwd=x",
+            "token=[REDACTED]",
+        ];
+        for inner in inners {
+            let raw = format!("password=\"a \\\" {inner} hunter2secret\" end");
+            let once = scrub_secrets_in_text(&raw, &[]);
+            assert_eq!(once.as_ref(), "password=\"[REDACTED]\" end", "{raw}");
+            assert!(!once.contains("hunter2secret"), "{raw}");
+            assert_eq!(
+                scrub_secrets_in_text(&once, &[]).as_ref(),
+                "password=\"[REDACTED]\" end",
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_keeps_escaped_inner_assignments_inside_the_quote() {
+        // Debug form (`\"` inside a quoted value) and JSON form (the same
+        // value inside a JSON string). The last pair is Debug of a string
+        // that already contains `\"`, so each quote is written `\\\"`.
+        let cases = [
+            (
+                "password=\"a \\\" b=\\\"hunter2secret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "password=\"a \\\" password=\\\"hunter2secret\\\"\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "password=\"a \\\" password=\\\"hunter2secret\\\" tailsecret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "password=\"a \\\" b=\\\"hunter2secret\\\" tailsecret\" end",
+                "password=\"[REDACTED]\" end",
+            ),
+            (
+                "{\"password\":\"a \\\" b=\\\"hunter2secret\"}",
+                "{\"password\":\"[REDACTED]\"}",
+            ),
+            (
+                "{\"password\":\"a \\\" password=\\\"hunter2secret\\\"\"}",
+                "{\"password\":\"[REDACTED]\"}",
+            ),
+            (
+                "password=\"a \\\\\\\" b=\\\\\\\"hunter2secret\"",
+                "password=\"[REDACTED]\"",
+            ),
+            (
+                "password=\"a \\\\\\\" password=\\\\\\\"hunter2secret\\\\\\\"\"",
+                "password=\"[REDACTED]\"",
+            ),
+        ];
+        for (raw, expect) in cases {
+            let once = scrub_secrets_in_text(raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert!(!once.contains("hunter2secret"), "{raw}");
+            assert!(!once.contains("tailsecret"), "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_escaped_quote_corpus_is_idempotent_and_does_not_leak() {
+        let secret = "hunter2secret";
+        let corpus = [
+            "password=\"a \\\" b=\\\"hunter2secret\" end",
+            "password=\"a \\\" password=\\\"hunter2secret\\\"\" end",
+            "password=\"a \\\" password=\\\"hunter2secret\\\" tailsecret\" end",
+            "password=\"a \\\" b=\\\"hunter2secret\\\" tailsecret\" end",
+            "{\"password\":\"a \\\" b=\\\"hunter2secret\"}",
+            "{\"password\":\"a \\\" password=\\\"hunter2secret\\\"\"}",
+            "password=\"a \\\\\\\" b=\\\\\\\"hunter2secret\"",
+            "password=\"a \\\\\\\" password=\\\\\\\"hunter2secret\\\\\\\"\"",
+            "password=\"a \\\" b \\\" hunter2secret\" end",
+            "secret=\"foo \\\"bar\\\" hunter2secret\"",
+            "api_key=\"x \\\"y\\\" hunter2secret\" tail",
+            "{\"password\":\"a \\\"b\\\" hunter2secret\"}",
+            "password=\"Ab3\\\",xYz9Qw\"",
+            "credentials=\"{\\\"name\\\": \\\"x\\\", \\\"conn\\\": \\\"AccountName=a;AccountKey=hunter2secret\\\"}\"",
+            "password=\"Ab3\\\" xYz9Qw\": connection refused",
+            "password=\"Ab3\\\" xYz9Qw\"\r\nnext",
+            "'password=\"Ab3\\\" xYz9Qw\"'",
+            "password=\"a \\\" b\"hunter2secret\" end",
+            "credentials=\"{\\\"id\\\": \\\"svc\\\", \\\"key\\\": \\\"AbCdSecretValue\\\", \\\"dsn\\\": \\\"host=db password=pw\\\"}\"",
+            "password=\"a \\\" b, token: hunter2secret\" end",
+            "password=\"a \\\" token: hunter2secret\" end",
+            "password=\"C:\\dir\\\" retrying \"connection refused\"",
+            "password=\"C:\\dir\\\" password=\\\"hunter2secret\\\"",
+            "password=\"C:\\dir\\\\\\\" password=\\\"hunter2secret\\\"",
+            "password=\"a\\\"password=\"hunter2secret\"",
+            "password=\"hunter2\\\"tail",
+            "password=\"C:\\dir\\\" user=bob",
+            "password=\"a \\\" password=true hunter2secret\" end",
+            "password=\"a \\\" password=false hunter2secret\" end",
+            "password=\"a \\\" secret=null hunter2secret\" end",
+            "password=\"a \\\" password=1234 hunter2secret\" end",
+            "password=\"a \\\" pwd=x hunter2secret\" end",
+            "password=\"a \\\" token=[REDACTED] hunter2secret\" end",
+            "token_type: Bearer password=\\\"hunter2secret\\\"",
+            "auth: Basic password=hunter2secret",
+            "secret=\"\\\"pwd=a",
+            "password=\"a \\\" b=\\\"hunter2secret\\\"\"tail\"",
+            "password=\"a \\\" x=\\\"hunter2secret\\\"\"tail\"",
+            "password=\"a \\\" name=\\\"hunter2secret\\\"\"tail\"",
+            "token:password= hunter2secret",
+            "password=x a\"password\"=y",
+            "password=x 9\"password\"=y",
+            "password=x a'password'=y",
+            "token=abc {b'password': b'x'}",
+            "password=x a\"password\"=y b\"secret\"=z",
+            "password=x 1'secret'=y 2\"password\"=z",
+        ];
+        for raw in corpus {
+            let once = scrub_secrets_in_text(raw, &[]).into_owned();
+            let twice = scrub_secrets_in_text(&once, &[]);
+            assert_eq!(twice.as_ref(), once, "{raw}");
+            assert!(!once.contains(secret), "{raw} -> {once}");
+            assert!(!once.contains("AbCdSecretValue"), "{raw} -> {once}");
+            assert!(!once.contains("tailsecret"), "{raw} -> {once}");
+            assert!(!once.contains("password=pw"), "{raw} -> {once}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_a_bare_assignment_after_an_odd_quote() {
+        let raw = "secret=\"\\\"pwd=a";
+        let expect = "secret=\"\\\"pwd=[REDACTED]";
+        let once = scrub_secrets_in_text(raw, &[]);
+        assert_eq!(once.as_ref(), expect);
+        assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect);
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_a_glued_tail_after_a_quoted_closer() {
+        for key in ["b", "x", "name"] {
+            let raw = format!("password=\"a \\\" {key}=\\\"hunter2secret\\\"\"tail\"");
+            let once = scrub_secrets_in_text(&raw, &[]);
+            assert_eq!(once.as_ref(), "password=\"[REDACTED]\"", "{raw}");
+            assert!(!once.contains("hunter2secret"), "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), once.as_ref());
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_the_value_after_a_swallowed_keyword() {
+        let raw = "token:password= hunter2secret";
+        let once = scrub_secrets_in_text(raw, &[]);
+        assert_eq!(once.as_ref(), "token:password= [REDACTED]");
+        assert!(!once.contains("hunter2secret"));
+        assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), once.as_ref());
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_a_backslash_before_a_multibyte_char() {
+        let chars = ["é", "€", "😀"];
+        for ch in chars {
+            let cases = [
+                (
+                    format!("password=\\\"{ch}"),
+                    "password=\\\"[REDACTED]".to_string(),
+                ),
+                (
+                    format!("token: \\\"C:\\{ch}cole"),
+                    "token: \\\"[REDACTED]".to_string(),
+                ),
+                (
+                    format!("api_key=\\'{ch}"),
+                    "api_key=\\'[REDACTED]".to_string(),
+                ),
+                (
+                    format!("password=\"a \\\" b=\\\"{ch}"),
+                    format!("password=\"[REDACTED]\\\" b=\\\"{ch}"),
+                ),
+            ];
+            for (raw, expect) in cases {
+                let once = scrub_secrets_in_text(&raw, &[]);
+                assert_eq!(once.as_ref(), expect, "{raw}");
+                assert!(once.contains(REDACTED), "{raw}");
+                assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_does_not_panic_on_edge_strings() {
+        let mut samples = vec![
+            "\\".to_string(),
+            "password=\\".to_string(),
+            "password=\"\\".to_string(),
+            "password=\\\"".to_string(),
+            "password=\\'".to_string(),
+            "token:\\".to_string(),
+            "\"\\".to_string(),
+            "\\é".to_string(),
+            "\\€".to_string(),
+            "\\😀".to_string(),
+            "secret=\"\\\"pwd=a".to_string(),
+        ];
+        let template = "password=\"a\\\"b=x\"";
+        for ch in ["é", "€", "😀"] {
+            let chars: Vec<char> = template.chars().collect();
+            for i in 0..=chars.len() {
+                let mut s = String::new();
+                for (n, c) in chars.iter().enumerate() {
+                    if n == i {
+                        s.push_str(ch);
+                    }
+                    s.push(*c);
+                }
+                if i == chars.len() {
+                    s.push_str(ch);
+                }
+                samples.push(s);
+            }
+        }
+        let alphabet = [
+            "a", "\\", "\"", "'", "=", ":", " ", "é", "€", "😀", "p", "\n", "pwd", "/",
+        ];
+        let mut state = 0x1234_5678_u64;
+        for _ in 0..400 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let len = (state % 32) as usize;
+            let mut s = String::new();
+            let mut step = state;
+            for _ in 0..len {
+                step = step.wrapping_mul(6364136223846793005).wrapping_add(1);
+                s.push_str(alphabet[(step as usize) % alphabet.len()]);
+            }
+            samples.push(s);
+        }
+        for sample in samples {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let once = scrub_secrets_in_text(&sample, &[]);
+                let _ = scrub_secrets_in_text(&once, &[]);
+            }));
+            assert!(result.is_ok(), "panic on {sample:?}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_keeps_text_before_a_glued_quoted_key() {
+        let cases = [
+            (
+                "password=x a\"password\"=y",
+                "password=[REDACTED] a\"password\"=y",
+            ),
+            (
+                "password=x 9\"password\"=y",
+                "password=[REDACTED] 9\"password\"=y",
+            ),
+            (
+                "password=x a'password'=y",
+                "password=[REDACTED] a'password'=y",
+            ),
+            (
+                "token=abc {b'password': b'x'}",
+                "token=[REDACTED] {b'password': b'x'}",
+            ),
+            (
+                "password=x a\"password\"=y b\"secret\"=z",
+                "password=[REDACTED] a\"password\"=y b\"secret\"=z",
+            ),
+            (
+                "password=x 1'secret'=y 2\"password\"=z",
+                "password=[REDACTED] 1'secret'=y 2\"password\"=z",
+            ),
+        ];
+        for (raw, expect) in cases {
+            let once = scrub_secrets_in_text(raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_past_the_skipped_key_depth_cap() {
+        for prefix in ["token:", "PASS:"] {
+            for spaced in [false, true] {
+                for n in [8, 9, 10, 11, 12, 50] {
+                    let mut raw = String::new();
+                    for _ in 0..n {
+                        raw.push_str(prefix);
+                        if spaced {
+                            raw.push(' ');
+                        }
+                    }
+                    raw.push_str("password=hunter2secret");
+                    let once = scrub_secrets_in_text(&raw, &[]);
+                    assert!(
+                        !once.contains("hunter2secret"),
+                        "{n} {prefix:?} spaced={spaced} leaked: {once}"
+                    );
+                    let kept = if n < 10 { n } else { 10 };
+                    let mut expect = String::new();
+                    for _ in 0..kept {
+                        expect.push_str(prefix);
+                        if spaced {
+                            expect.push(' ');
+                        }
+                    }
+                    if n < 10 {
+                        expect.push_str("password=[REDACTED]");
+                    } else {
+                        expect.push_str("[REDACTED]");
+                    }
+                    assert_eq!(once.as_ref(), expect, "{n} {prefix:?} spaced={spaced}");
+                    assert_eq!(
+                        scrub_secrets_in_text(&once, &[]).as_ref(),
+                        expect,
+                        "{n} {prefix:?} spaced={spaced}"
+                    );
+                }
+            }
+        }
+        let mut long = "token: ".repeat(20_000);
+        long.push_str("password=hunter2secret");
+        let started = std::time::Instant::now();
+        let out = scrub_secrets_in_text(&long, &[]);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "token chain took {elapsed:?} for {} bytes",
+            long.len()
+        );
+        assert!(!out.contains("hunter2secret"));
+        assert_eq!(out.as_ref(), format!("{}[REDACTED]", "token: ".repeat(10)));
+        assert_eq!(scrub_secrets_in_text(&out, &[]).as_ref(), out.as_ref());
     }
 }
