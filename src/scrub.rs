@@ -1488,7 +1488,13 @@ fn scrub_assignments(text: &str) -> std::borrow::Cow<'_, str> {
             // The match must not start after an ASCII letter or digit.
             // `password` still ends the key, so `notpassword=secret` redacts.
             // `_` is a boundary, so `_password=` and `DB_PASS=` match too.
-            cursor = matched.start() + 1;
+            // The bytes we step over still belong in the output
+            // (`password=x a"password"=y` keeps ` a"`).
+            let next = matched.start() + 1;
+            if next > cursor {
+                out.push_str(&text[cursor..next]);
+            }
+            cursor = next;
             continue;
         }
         let Some(key) = cap(&caps, "key_q").or_else(|| cap(&caps, "key_bare")) else {
@@ -1541,8 +1547,12 @@ fn scrub_nested_assignments(value: &str) -> std::borrow::Cow<'_, str> {
     if value.is_empty() {
         return std::borrow::Cow::Borrowed(value);
     }
-    // Nine skipped keys still reach an inner assignment.
+    // Nine skipped keys still reach an inner assignment. Past that, a value
+    // that still contains an assignment is redacted whole so the tail cannot leak.
     if DEPTH.with(|cell| cell.get()) >= 9 {
+        if SECRET_PATTERNS.assignment.is_match(value) {
+            return std::borrow::Cow::Borrowed(REDACTED);
+        }
         return std::borrow::Cow::Borrowed(value);
     }
     DEPTH.with(|cell| cell.set(cell.get() + 1));
@@ -3573,6 +3583,12 @@ mod tests {
             "password=\"a \\\" x=\\\"hunter2secret\\\"\"tail\"",
             "password=\"a \\\" name=\\\"hunter2secret\\\"\"tail\"",
             "token:password= hunter2secret",
+            "password=x a\"password\"=y",
+            "password=x 9\"password\"=y",
+            "password=x a'password'=y",
+            "token=abc {b'password': b'x'}",
+            "password=x a\"password\"=y b\"secret\"=z",
+            "password=x 1'secret'=y 2\"password\"=z",
         ];
         for raw in corpus {
             let once = scrub_secrets_in_text(raw, &[]).into_owned();
@@ -3699,5 +3715,95 @@ mod tests {
             }));
             assert!(result.is_ok(), "panic on {sample:?}");
         }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_keeps_text_before_a_glued_quoted_key() {
+        let cases = [
+            (
+                "password=x a\"password\"=y",
+                "password=[REDACTED] a\"password\"=y",
+            ),
+            (
+                "password=x 9\"password\"=y",
+                "password=[REDACTED] 9\"password\"=y",
+            ),
+            (
+                "password=x a'password'=y",
+                "password=[REDACTED] a'password'=y",
+            ),
+            (
+                "token=abc {b'password': b'x'}",
+                "token=[REDACTED] {b'password': b'x'}",
+            ),
+            (
+                "password=x a\"password\"=y b\"secret\"=z",
+                "password=[REDACTED] a\"password\"=y b\"secret\"=z",
+            ),
+            (
+                "password=x 1'secret'=y 2\"password\"=z",
+                "password=[REDACTED] 1'secret'=y 2\"password\"=z",
+            ),
+        ];
+        for (raw, expect) in cases {
+            let once = scrub_secrets_in_text(raw, &[]);
+            assert_eq!(once.as_ref(), expect, "{raw}");
+            assert_eq!(scrub_secrets_in_text(&once, &[]).as_ref(), expect, "{raw}");
+        }
+    }
+
+    #[test]
+    fn scrub_secrets_in_text_redacts_past_the_skipped_key_depth_cap() {
+        for prefix in ["token:", "PASS:"] {
+            for spaced in [false, true] {
+                for n in [8, 9, 10, 11, 12, 50] {
+                    let mut raw = String::new();
+                    for _ in 0..n {
+                        raw.push_str(prefix);
+                        if spaced {
+                            raw.push(' ');
+                        }
+                    }
+                    raw.push_str("password=hunter2secret");
+                    let once = scrub_secrets_in_text(&raw, &[]);
+                    assert!(
+                        !once.contains("hunter2secret"),
+                        "{n} {prefix:?} spaced={spaced} leaked: {once}"
+                    );
+                    let kept = if n < 10 { n } else { 10 };
+                    let mut expect = String::new();
+                    for _ in 0..kept {
+                        expect.push_str(prefix);
+                        if spaced {
+                            expect.push(' ');
+                        }
+                    }
+                    if n < 10 {
+                        expect.push_str("password=[REDACTED]");
+                    } else {
+                        expect.push_str("[REDACTED]");
+                    }
+                    assert_eq!(once.as_ref(), expect, "{n} {prefix:?} spaced={spaced}");
+                    assert_eq!(
+                        scrub_secrets_in_text(&once, &[]).as_ref(),
+                        expect,
+                        "{n} {prefix:?} spaced={spaced}"
+                    );
+                }
+            }
+        }
+        let mut long = "token: ".repeat(20_000);
+        long.push_str("password=hunter2secret");
+        let started = std::time::Instant::now();
+        let out = scrub_secrets_in_text(&long, &[]);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "token chain took {elapsed:?} for {} bytes",
+            long.len()
+        );
+        assert!(!out.contains("hunter2secret"));
+        assert_eq!(out.as_ref(), format!("{}[REDACTED]", "token: ".repeat(10)));
+        assert_eq!(scrub_secrets_in_text(&out, &[]).as_ref(), out.as_ref());
     }
 }
