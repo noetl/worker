@@ -18,10 +18,12 @@
 //! worker-side switch).
 //!
 //! `remove_var` only drops libc's pointer. On Linux `/proc/<pid>/environ`
-//! reads the initial environment block, so the value bytes have to be
-//! overwritten first or they stay visible there. The variable's name can
-//! remain in that block, and a step `env:` entry is applied later by the tool.
-//! Neither is an OS isolation boundary.
+//! reads the live initial environment block, so the value bytes have to be
+//! overwritten first or they stay visible there. [`crate::secrets::file_env::hydrate`]
+//! does that overwrite before `set_var`: `setenv` points the slot at a new
+//! heap copy and would otherwise leave the original stack value in the block.
+//! The variable's name can remain, and a step `env:` entry is applied later
+//! by the tool. Neither is an OS isolation boundary.
 //!
 //! # Absence versus a value that cannot be a header
 //!
@@ -57,14 +59,16 @@ pub(crate) static PROCESS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new
 /// [`PROCESS_ENV_LOCK`] so the restore runs while the lock is still held.
 #[cfg(test)]
 pub(crate) struct EnvRestore {
-    saved: Vec<(&'static str, Option<String>)>,
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
 
 #[cfg(test)]
 impl EnvRestore {
+    /// `var_os`, not `var`: a non-UTF-8 value must be put back as it was,
+    /// not dropped because it failed to decode.
     pub(crate) fn capture(keys: &[&'static str]) -> Self {
         Self {
-            saved: keys.iter().map(|k| (*k, std::env::var(k).ok())).collect(),
+            saved: keys.iter().map(|k| (*k, std::env::var_os(k))).collect(),
         }
     }
 }
@@ -228,16 +232,19 @@ pub fn load_and_scrub() -> Result<Option<InternalApiToken>, InvalidInternalApiTo
 /// Overwrite the current value of `name` with zeros, in place.
 ///
 /// `getenv` returns a pointer at the value inside the `NAME=value` string the
-/// process environment holds. On Linux that string is the initial stack block
-/// `/proc/<pid>/environ` exposes, until something replaces the pointer.
-/// `remove_var` does not clear it.
+/// process environment holds. On Linux `/proc/<pid>/environ` reads that
+/// initial block live. `setenv` / `std::env::set_var` replaces the pointer
+/// with a heap copy and leaves the old bytes in the block, so this has to run
+/// *before* [`crate::secrets::file_env::hydrate`] calls `set_var`, and again
+/// in [`load_and_scrub`] before `remove_var`. `remove_var` itself does not
+/// clear the bytes.
 ///
 /// An empty value is a pointer at the terminating NUL. The length is then 0
 /// and [`std::ptr::write_bytes`] writes nothing. A missing variable is a null
-/// pointer and is left alone. A value with no NUL within 64 KiB is left alone
-/// rather than scribbling past the string.
+/// pointer and is left alone. `getenv` returns a NUL-terminated C string, so
+/// the scan runs to that NUL with no length cap.
 #[cfg(unix)]
-fn zero_current_environ_value(name: &str) {
+pub(crate) fn zero_current_environ_value(name: &str) {
     // Rust 2024 makes this block `unsafe` to declare; the call is unsafe in
     // every edition because it reads process-global mutable state.
     unsafe extern "C" {
@@ -247,24 +254,23 @@ fn zero_current_environ_value(name: &str) {
     let Ok(c_name) = std::ffi::CString::new(name) else {
         return;
     };
-    // SAFETY: production calls this from `load_and_scrub` while the process
-    // is still single-threaded, before the runtime exists. `getenv` returns
-    // null or a pointer to a mutable NUL-terminated value this process owns.
-    // The scan stops at the first NUL and refuses a string with no NUL inside
-    // 64 KiB, so `write_bytes` stays inside that value and does not touch the
-    // terminator. No other thread is in `getenv` / `setenv` / `putenv`.
+    // SAFETY: callers are `load_and_scrub` and `file_env::hydrate`, both from
+    // `main` while the process is still single-threaded, before the runtime
+    // exists. No other thread is in `getenv` / `setenv` / `putenv`.
+    //
+    // POSIX does not promise that `getenv` returns a mutable buffer. The
+    // pointer is writable in practice on glibc, musl, and macOS during this
+    // single-threaded startup window, which is the only place we write it.
+    // The scan stops at the first NUL, so `write_bytes` stays inside the
+    // value and does not touch the terminator.
     unsafe {
         let ptr = getenv(c_name.as_ptr());
         if ptr.is_null() {
             return;
         }
-        const MAX_VALUE_LEN: usize = 64 * 1024;
         let mut len = 0usize;
-        while len < MAX_VALUE_LEN && *ptr.add(len) != 0 {
+        while *ptr.add(len) != 0 {
             len += 1;
-        }
-        if len == MAX_VALUE_LEN {
-            return;
         }
         std::ptr::write_bytes(ptr, 0, len);
     }
@@ -519,5 +525,127 @@ mod tests {
                 assert!(scrub < at, "load_and_scrub() must run before {reader}");
             }
         }
+    }
+
+    /// The token is in the child's *initial* environment, which is the block
+    /// `/proc/self/environ` reads. `setenv` during file hydration must not
+    /// leave that original value behind, and `load_and_scrub` must not leave
+    /// the file value behind either.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_environ_drops_the_initial_token() {
+        const CHILD: &str = "NOETL_ENVIRON_SCRUB_CHILD";
+        const MODE: &str = "NOETL_ENVIRON_SCRUB_MODE";
+        const ENV_SECRET: &str = "init-env-token-9f3c";
+        const FILE_SECRET: &str = "file-token-a17b";
+        const TEST_NAME: &str =
+            "secrets::internal_token::tests::linux_proc_environ_drops_the_initial_token";
+
+        if std::env::var(CHILD).ok().as_deref() == Some("1") {
+            linux_scrub_child(MODE, ENV_SECRET, FILE_SECRET);
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "environ-scrub-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("token");
+        std::fs::write(&file, format!("{FILE_SECRET}\n")).unwrap();
+
+        expect_child_clean("env", None::<&str>, CHILD, MODE, ENV_SECRET, TEST_NAME);
+        expect_child_clean(
+            "dual",
+            Some(file.to_str().expect("temp path is utf-8")),
+            CHILD,
+            MODE,
+            ENV_SECRET,
+            TEST_NAME,
+        );
+
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn expect_child_clean(
+        mode: &str,
+        token_file: Option<&str>,
+        child_flag: &str,
+        mode_var: &str,
+        env_secret: &str,
+        test_name: &str,
+    ) {
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--exact")
+            .arg(test_name)
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env_clear()
+            .env(child_flag, "1")
+            .env(mode_var, mode)
+            .env(ENV_NAME, env_secret);
+        if let Some(path) = token_file {
+            cmd.env("NOETL_INTERNAL_API_TOKEN_FILE", path);
+        }
+        if let Some(ld) = std::env::var_os("LD_LIBRARY_PATH") {
+            cmd.env("LD_LIBRARY_PATH", ld);
+        }
+        let out = cmd.output().expect("spawn environ scrub child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("SCRUB_CHILD_OK"),
+            "mode {mode} status {:?} stdout {stdout} stderr {stderr}",
+            out.status,
+        );
+        assert!(
+            !stdout.contains(env_secret) && !stderr.contains(env_secret),
+            "child output echoed the initial token"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_scrub_child(mode_var: &str, env_secret: &str, file_secret: &str) {
+        let mode = std::env::var(mode_var).unwrap_or_default();
+        let report = crate::secrets::file_env::hydrate();
+        let token = crate::secrets::internal_token::load_and_scrub()
+            .expect("scrub-child: load_and_scrub rejected the token");
+        let environ =
+            std::fs::read("/proc/self/environ").expect("scrub-child: read /proc/self/environ");
+        let contains = |needle: &str| {
+            environ
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        };
+        assert!(
+            !contains(env_secret),
+            "scrub-child: initial env token still in /proc/self/environ"
+        );
+        assert!(
+            !contains(file_secret),
+            "scrub-child: file token still in /proc/self/environ"
+        );
+        let ok = match mode.as_str() {
+            "env" => {
+                token.as_deref() == Some(env_secret)
+                    && report
+                        .iter()
+                        .all(|(_, source)| *source != crate::secrets::file_env::Source::File)
+            }
+            "dual" => token.as_deref() == Some(file_secret),
+            _ => false,
+        };
+        assert!(
+            ok,
+            "scrub-child: hydrate/scrub returned the wrong token for mode {mode}"
+        );
+        println!("SCRUB_CHILD_OK");
     }
 }

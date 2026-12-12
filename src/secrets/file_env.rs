@@ -102,6 +102,14 @@ pub fn hydrate() -> Vec<(&'static str, Source)> {
                 // not part of the secret; a bearer token with `\n` appended
                 // fails auth in a way that looks like a wrong value rather than
                 // a formatting bug.
+                //
+                // Zero the value `getenv` still points at before `set_var`.
+                // On glibc, `setenv` hangs a new heap string off the `environ`
+                // slot and leaves the previous bytes in the initial block that
+                // `/proc/<pid>/environ` reads. Zeroing afterwards only clears
+                // the heap copy.
+                #[cfg(unix)]
+                super::internal_token::zero_current_environ_value(var);
                 // SAFETY: see the contract above — called before any thread.
                 unsafe { std::env::set_var(var, c.trim_end_matches(['\n', '\r'])) };
             }
@@ -213,21 +221,27 @@ mod tests {
     /// This lives here rather than in kind because kind cannot show it. The
     /// kind control plane does not enforce the internal API token (a bogus
     /// bearer returns 200), so a worker started with a deliberately wrong token
-    /// registers happily and proves nothing. And `/proc/<pid>/environ` is a
-    /// snapshot taken at exec time — it does not reflect `setenv` made by the
-    /// process, so reading it back would show the ORIGINAL value however well
-    /// hydration worked. Both roads lead to a confident wrong answer; this one
-    /// is decisive.
+    /// registers happily and proves nothing. `/proc/<pid>/environ` reads the
+    /// live initial environment block, not a snapshot frozen at exec and not
+    /// libc's `environ` pointer array: `setenv` that replaces the pointer does
+    /// not update those bytes, while an in-place overwrite does. This test
+    /// therefore reads `std::env::var` after `hydrate`, which is the value the
+    /// process will actually send.
     #[test]
     fn the_file_value_wins_over_an_existing_env_value() {
         let _g = env_lock();
+        let _restore = crate::secrets::internal_token::EnvRestore::capture(&[
+            "NOETL_INTERNAL_API_TOKEN",
+            "NOETL_INTERNAL_API_TOKEN_FILE",
+        ]);
         let var = HYDRATED[0];
         let dir = std::env::temp_dir().join(format!("fe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("token");
         std::fs::write(&path, "FILE-VALUE\n").unwrap();
 
-        // SAFETY: guarded by PROCESS_ENV_LOCK; restored below.
+        // SAFETY: guarded by PROCESS_ENV_LOCK; EnvRestore puts the previous
+        // values back, including if an assertion fails.
         unsafe {
             std::env::set_var(var, "ENV-VALUE");
             std::env::set_var(format!("{var}_FILE"), path.to_str().unwrap());
@@ -241,10 +255,6 @@ mod tests {
             "the file must OVERWRITE the env value, and its trailing newline              must be trimmed — a bearer with \\n appended fails auth in a way              that looks like a wrong token rather than a formatting bug"
         );
 
-        unsafe {
-            std::env::remove_var(format!("{var}_FILE"));
-            std::env::remove_var(var);
-        }
         let _ = std::fs::remove_file(&path);
     }
 
@@ -253,8 +263,13 @@ mod tests {
     #[test]
     fn an_existing_env_value_is_untouched_when_no_file_is_configured() {
         let _g = env_lock();
+        let _restore = crate::secrets::internal_token::EnvRestore::capture(&[
+            "NOETL_INTERNAL_API_TOKEN",
+            "NOETL_INTERNAL_API_TOKEN_FILE",
+        ]);
         let var = HYDRATED[0];
-        // SAFETY: guarded by PROCESS_ENV_LOCK; restored below.
+        // SAFETY: guarded by PROCESS_ENV_LOCK; EnvRestore puts the previous
+        // values back, including if an assertion fails.
         unsafe {
             std::env::set_var(var, "ENV-VALUE");
             std::env::remove_var(format!("{var}_FILE"));
@@ -262,7 +277,6 @@ mod tests {
         let out = hydrate();
         assert_eq!(out[0].1, Source::Env);
         assert_eq!(std::env::var(var).unwrap(), "ENV-VALUE");
-        unsafe { std::env::remove_var(var) };
     }
 
     /// An unusable file must leave the env value intact — the fallback has to be
@@ -270,8 +284,13 @@ mod tests {
     #[test]
     fn an_unusable_file_leaves_the_env_value_intact() {
         let _g = env_lock();
+        let _restore = crate::secrets::internal_token::EnvRestore::capture(&[
+            "NOETL_INTERNAL_API_TOKEN",
+            "NOETL_INTERNAL_API_TOKEN_FILE",
+        ]);
         let var = HYDRATED[0];
-        // SAFETY: guarded by PROCESS_ENV_LOCK; restored below.
+        // SAFETY: guarded by PROCESS_ENV_LOCK; EnvRestore puts the previous
+        // values back, including if an assertion fails.
         unsafe {
             std::env::set_var(var, "ENV-VALUE");
             std::env::set_var(format!("{var}_FILE"), "/definitely/not/here");
@@ -283,10 +302,6 @@ mod tests {
             "ENV-VALUE",
             "fallback must preserve the env value, not clear it"
         );
-        unsafe {
-            std::env::remove_var(format!("{var}_FILE"));
-            std::env::remove_var(var);
-        }
     }
 
     /// The guard above must be able to fail; a source check that can only pass

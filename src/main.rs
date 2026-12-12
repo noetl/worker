@@ -30,11 +30,14 @@ fn main() -> Result<()> {
     // Placement is pinned by secrets::file_env::tests::hydrate_is_called_at_the_top_of_main.
     let secret_sources = noetl_worker::secrets::file_env::hydrate();
 
-    // Single read of NOETL_INTERNAL_API_TOKEN, then remove it from the process
-    // environment. `remove_var` is unsafe in Rust 2024: it races any other
-    // thread calling `getenv`. This runs before the multi-thread runtime
-    // exists, while the process is still single-threaded. The resolved token
-    // is passed into the worker; nothing later reads it from `std::env`.
+    // Single read of NOETL_INTERNAL_API_TOKEN. On Unix the value bytes are
+    // overwritten in place before `remove_var`, which only drops libc's
+    // pointer; `hydrate` above did the same overwrite before any `set_var`,
+    // so a dual-run file value does not leave the original stack bytes in
+    // `/proc/<pid>/environ`. `remove_var` is unsafe in Rust 2024: it races
+    // any other thread calling `getenv`. This runs before the multi-thread
+    // runtime exists, while the process is still single-threaded. The resolved
+    // token is passed into the worker; nothing later reads it from `std::env`.
     let internal_token = noetl_worker::secrets::internal_token::load_and_scrub()?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
