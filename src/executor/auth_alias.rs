@@ -1286,6 +1286,70 @@ mod tests {
         );
     }
 
+    /// System-pool shape after the keychain allow-list copies the scrubbed
+    /// internal token into `ctx.secrets`. The auth block must use that
+    /// value and must not call `/api/credentials/NOETL_INTERNAL_API_TOKEN`.
+    #[tokio::test]
+    async fn internal_api_token_auth_block_resolves_from_context_secrets() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let recorded = hits.clone();
+        let app = axum::Router::new().route(
+            "/api/credentials/{alias}",
+            axum::routing::get(
+                move |axum::extract::Path(_alias): axum::extract::Path<String>| {
+                    let recorded = recorded.clone();
+                    async move {
+                        recorded.fetch_add(1, Ordering::SeqCst);
+                        Err::<axum::Json<serde_json::Value>, axum::http::StatusCode>(
+                            axum::http::StatusCode::NOT_FOUND,
+                        )
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let base = format!("http://{addr}");
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("axum serve");
+        });
+
+        let client = ControlPlaneClient::new(&base);
+        let mut cfg = serde_json::json!({
+            "kind": "http",
+            "auth": {"type": "bearer", "credential": "NOETL_INTERNAL_API_TOKEN"},
+        });
+        let mut context_secrets = HashMap::new();
+        context_secrets.insert(
+            "NOETL_INTERNAL_API_TOKEN".to_string(),
+            "trimmed-internal-token".to_string(),
+        );
+        let secrets = resolve_auth_alias(&mut cfg, &client, 1, &context_secrets)
+            .await
+            .expect("a context secret must satisfy the auth block without a keychain fetch");
+        assert!(
+            secrets.is_empty(),
+            "the context value must not be replaced by a fetched credential"
+        );
+        assert_eq!(cfg["auth"]["type"], "bearer");
+        assert_eq!(cfg["auth"]["credential"], "NOETL_INTERNAL_API_TOKEN");
+        assert!(
+            !cfg.to_string().contains("trimmed-internal-token"),
+            "the context secret must not be copied into the tool config"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "must not call /api/credentials/NOETL_INTERNAL_API_TOKEN"
+        );
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn no_op_when_tool_config_has_no_auth_field() {
         let client = ControlPlaneClient::new("http://0.0.0.0:0");

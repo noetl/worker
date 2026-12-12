@@ -32,6 +32,7 @@ use std::sync::Arc;
 
 use crate::client::{ControlPlaneClient, ExecutorEvent};
 use crate::executor::case_evaluator::{CaseAction, CaseEvaluator};
+use crate::secrets::internal_token::InternalApiToken;
 use crate::snowflake::SnowflakeGen;
 
 /// Catalog path + seed version of the off-server drive plug-in the server
@@ -76,37 +77,100 @@ pub(crate) const KEYCHAIN_ENV_ALLOWLIST_VAR: &str = "NOETL_KEYCHAIN_ENV_VARS";
 /// first failure.  See noetl/ai-meta#78.
 pub(crate) const MAX_PREDISPATCH_ATTEMPTS: u32 = 3;
 
-/// Parse the comma-separated allow-list + look up each env var.
-/// Names that are missing / empty in the environment are silently
-/// skipped — that way an operator can stage rollouts (define the
-/// allow-list ahead of mounting the Secret) without spamming
-/// startup logs.
+/// Parse the comma-separated allow-list and resolve each name.
 ///
 /// Returns a `(alias → value)` map ready to merge into
 /// `ExecutionContext.secrets`.  Keys are the env-var names verbatim,
 /// matching the convention playbook authors reference (so a
 /// `bearer_token: NOETL_FLIGHT_BEARER_TOKEN` field resolves directly
 /// without any prefix-strip transformation).
-pub(crate) fn load_keychain_env_allowlist() -> HashMap<String, String> {
-    let raw = match std::env::var(KEYCHAIN_ENV_ALLOWLIST_VAR) {
-        Ok(s) => s,
-        Err(_) => return HashMap::new(),
+///
+/// `NOETL_INTERNAL_API_TOKEN` is the exception. Startup
+/// ([`crate::secrets::internal_token::load_and_scrub`], PR #425) removes
+/// it from the process environment before this runs, including when a
+/// `NOETL_INTERNAL_API_TOKEN_FILE` CSI mount was hydrated into that
+/// variable first. When the allow-list names that exact string, the
+/// value is the normalised token in `internal_token` — never
+/// `std::env::var("NOETL_INTERNAL_API_TOKEN")`, and the name is not
+/// written back into the process environment or `/proc/<pid>/environ`.
+/// Any other spelling, including `NOETL_INTERNAL_API_TOKEN_FILE` and
+/// case variants, is an ordinary env lookup and does not unlock the
+/// in-memory token. The token is omitted entirely when the allow-list
+/// does not name it.
+///
+/// A name that is missing or empty is left out of the map. One warning
+/// lists those names and no values, so a rollout that allow-lists a
+/// Secret before mounting it is visible without logging a credential.
+pub(crate) fn load_keychain_env_allowlist(
+    internal_token: Option<&InternalApiToken>,
+) -> HashMap<String, String> {
+    let Ok(raw) = std::env::var(KEYCHAIN_ENV_ALLOWLIST_VAR) else {
+        return HashMap::new();
     };
+    let (out, missing) = resolve_keychain_env_allowlist(&raw, internal_token, |name| {
+        // The resolver does not ask for this name. Refusing here too
+        // means a later edit cannot read the scrubbed token back out
+        // of the process environment.
+        if name == crate::secrets::internal_token::ENV_NAME {
+            return None;
+        }
+        std::env::var(name).ok()
+    });
+    warn_unresolved_keychain_names(&missing);
+    out
+}
+
+/// Resolve `allowlist` (the raw [`KEYCHAIN_ENV_ALLOWLIST_VAR`] value).
+///
+/// `lookup` is consulted for every name except the exact string
+/// `NOETL_INTERNAL_API_TOKEN`, which comes only from `internal_token`
+/// ([`InternalApiToken::as_str`], already trimmed). The second value is
+/// the allow-listed names that resolved to missing or empty, in
+/// first-seen order, without duplicates.
+pub(crate) fn resolve_keychain_env_allowlist(
+    allowlist: &str,
+    internal_token: Option<&InternalApiToken>,
+    mut lookup: impl FnMut(&str) -> Option<String>,
+) -> (HashMap<String, String>, Vec<String>) {
     let mut out = HashMap::new();
-    for name in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        match std::env::var(name) {
-            Ok(value) if !value.is_empty() => {
+    let mut missing = Vec::new();
+    for name in allowlist
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let value = if name == crate::secrets::internal_token::ENV_NAME {
+            internal_token
+                .map(InternalApiToken::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        } else {
+            lookup(name).filter(|value| !value.is_empty())
+        };
+        match value {
+            Some(value) => {
                 out.insert(name.to_string(), value);
             }
-            _ => {
-                // Allow-listed but not yet set on the pod — silent
-                // skip.  An operator who's mid-rollout (allow-list
-                // ahead of Secret mount) shouldn't see a noisy log
-                // line per startup.
+            None => {
+                if !missing.iter().any(|seen| seen == name) {
+                    missing.push(name.to_string());
+                }
             }
         }
     }
-    out
+    (out, missing)
+}
+
+/// Names only. Values are credentials and must not appear in the log.
+fn warn_unresolved_keychain_names(missing: &[String]) {
+    if missing.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        names = ?missing,
+        count = missing.len(),
+        "NOETL_KEYCHAIN_ENV_VARS names are unset or empty and were not loaded into the keychain"
+    );
 }
 
 /// Command executor that runs tools and evaluates cases.
@@ -232,6 +296,10 @@ impl CommandExecutor {
     /// `result_fetch.bearer_token: NOETL_FLIGHT_BEARER_TOKEN`
     /// resolve via `ctx.get_secret(alias)`.  See
     /// [`load_keychain_env_allowlist`] for the env-var contract.
+    ///
+    /// `NOETL_INTERNAL_API_TOKEN`, when the allow-list names it, is
+    /// copied from `client` (the token startup scrubbed out of the
+    /// process environment).  It is not read back from `std::env`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         client: ControlPlaneClient,
@@ -243,7 +311,7 @@ impl CommandExecutor {
         state_builder_index: crate::state_builder::SharedWalIndex,
         state_builder_nats_url: String,
     ) -> Self {
-        let keychain_env = load_keychain_env_allowlist();
+        let keychain_env = load_keychain_env_allowlist(client.internal_token());
         if !keychain_env.is_empty() {
             // Observability per `agents/rules/observability.md` —
             // log the KEY NAMES at startup (not values; values are
@@ -2191,16 +2259,30 @@ struct ShmPayload {
     row_count: Option<u64>,
 }
 
+/// Shortest secret this list will hand to the free-text scrubber.
+///
+/// [`crate::scrub::scrub_secrets_in_text`] drops known values shorter
+/// than this (see `KnownFinder::prepare`). A one-character needle would
+/// be stripped out of unrelated words, which is why both sides share
+/// the floor. `NOETL_INTERNAL_API_TOKEN` is not a special case: once
+/// the allow-list has copied it into `ctx.secrets` it is included here
+/// exactly when it is at least this long, and that is the only length
+/// the scrubber will redact. A shorter token is left alone, the same
+/// as any other short secret.
+const MIN_SCRUBBED_SECRET_LEN: usize = 8;
+
 /// Secret values in scope for this command.
 ///
-/// Every `ctx.secrets` value of at least 8 bytes is included. Keychain
-/// template fields are included only when the field name is a credential.
-/// Host, user, database, and other connection metadata are not, so a value
-/// such as `postgres` is not stripped out of `postgresql`.
+/// Every `ctx.secrets` value of at least [`MIN_SCRUBBED_SECRET_LEN`]
+/// bytes is included, including `NOETL_INTERNAL_API_TOKEN` when the
+/// keychain allow-list placed it there. Keychain template fields are
+/// included only when the field name is a credential. Host, user,
+/// database, and other connection metadata are not, so a value such as
+/// `postgres` is not stripped out of `postgresql`.
 pub(crate) fn known_secret_values(ctx: &ExecutionContext) -> Vec<String> {
     let mut out = Vec::new();
     for value in ctx.secrets.values() {
-        if value.len() >= 8 {
+        if value.len() >= MIN_SCRUBBED_SECRET_LEN {
             out.push(value.clone());
         }
     }
@@ -2254,7 +2336,7 @@ fn keychain_field_is_metadata(key: &str) -> bool {
 fn collect_secret_strings(key: &str, value: &serde_json::Value, out: &mut Vec<String>) {
     match value {
         serde_json::Value::String(secret) => {
-            if secret.len() >= 8 && !keychain_field_is_metadata(key) {
+            if secret.len() >= MIN_SCRUBBED_SECRET_LEN && !keychain_field_is_metadata(key) {
                 out.push(secret.clone());
             }
         }
@@ -5703,7 +5785,7 @@ mod tests {
         // Default no-auth shape — the allow-list env var isn't set,
         // existing deployments (pre-#34) keep working unchanged.
         let _g = EnvGuard::unset(KEYCHAIN_ENV_ALLOWLIST_VAR);
-        let loaded = load_keychain_env_allowlist();
+        let loaded = load_keychain_env_allowlist(None);
         assert!(loaded.is_empty(), "expected empty map, got {loaded:?}");
     }
 
@@ -5715,7 +5797,7 @@ mod tests {
         );
         let _a = EnvGuard::set("TEST_NOETL_KC_VAR_A", "alpha-secret");
         let _b = EnvGuard::set("TEST_NOETL_KC_VAR_B", "beta-secret");
-        let loaded = load_keychain_env_allowlist();
+        let loaded = load_keychain_env_allowlist(None);
         assert_eq!(loaded.len(), 2);
         assert_eq!(
             loaded.get("TEST_NOETL_KC_VAR_A").map(String::as_str),
@@ -5735,7 +5817,7 @@ mod tests {
         );
         let _a = EnvGuard::set("TEST_NOETL_KC_WS_A", "first");
         let _b = EnvGuard::set("TEST_NOETL_KC_WS_B", "second");
-        let loaded = load_keychain_env_allowlist();
+        let loaded = load_keychain_env_allowlist(None);
         assert_eq!(loaded.len(), 2);
         assert_eq!(
             loaded.get("TEST_NOETL_KC_WS_A").map(String::as_str),
@@ -5748,17 +5830,19 @@ mod tests {
     }
 
     #[test]
-    fn keychain_env_silently_skips_missing_vars() {
-        // Operator allow-listed a var ahead of mounting the Secret
-        // — startup proceeds without it (mid-rollout shape) rather
-        // than spamming a warn / refusing to start.
+    fn keychain_env_omits_missing_vars() {
+        // Operator allow-listed a var ahead of mounting the Secret.
+        // Startup proceeds without it (mid-rollout shape) rather than
+        // refusing to start. The name is omitted from the map; a warn
+        // that lists names only is covered by
+        // `keychain_allowlist_warns_unresolved_names_without_values`.
         let _g = EnvGuard::set(
             KEYCHAIN_ENV_ALLOWLIST_VAR,
             "TEST_NOETL_KC_PRESENT,TEST_NOETL_KC_ABSENT",
         );
         let _p = EnvGuard::set("TEST_NOETL_KC_PRESENT", "here");
         let _a = EnvGuard::unset("TEST_NOETL_KC_ABSENT");
-        let loaded = load_keychain_env_allowlist();
+        let loaded = load_keychain_env_allowlist(None);
         assert_eq!(loaded.len(), 1);
         assert_eq!(
             loaded.get("TEST_NOETL_KC_PRESENT").map(String::as_str),
@@ -5776,15 +5860,476 @@ mod tests {
         // than failing closed.
         let _g = EnvGuard::set(KEYCHAIN_ENV_ALLOWLIST_VAR, "TEST_NOETL_KC_BLANK");
         let _b = EnvGuard::set("TEST_NOETL_KC_BLANK", "");
-        let loaded = load_keychain_env_allowlist();
+        let loaded = load_keychain_env_allowlist(None);
         assert!(loaded.is_empty(), "blank values must be skipped");
     }
 
     #[test]
     fn keychain_env_empty_allowlist_returns_empty() {
         let _g = EnvGuard::set(KEYCHAIN_ENV_ALLOWLIST_VAR, "");
-        let loaded = load_keychain_env_allowlist();
+        let loaded = load_keychain_env_allowlist(None);
         assert!(loaded.is_empty());
+    }
+
+    fn token_from(raw: &str) -> InternalApiToken {
+        crate::secrets::internal_token::normalize(Some(raw))
+            .expect("test token is a legal header value")
+            .expect("test token is non-empty after trim")
+    }
+
+    /// Pairs with [`env_lock_acquire`]: that function bumps a thread-local
+    /// depth, and [`EnvGuard`]'s drop is what brings it back down. A guard
+    /// that only holds the mutex would leak the depth and let the next
+    /// env test on this thread skip the lock.
+    struct EnvDepthGuard;
+
+    impl Drop for EnvDepthGuard {
+        fn drop(&mut self) {
+            ENV_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+
+    /// `PROCESS_ENV_LOCK` (internal-token / file hydration) then this
+    /// module's `ENV_LOCK`. [`EnvRestore`] runs on the way out, before
+    /// either lock is released — locals drop in reverse declaration order.
+    fn with_process_env(keys: &[&'static str], body: impl FnOnce()) {
+        let _process = crate::secrets::internal_token::PROCESS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _keychain = env_lock_acquire();
+        let _depth = EnvDepthGuard;
+        let _restore = crate::secrets::internal_token::EnvRestore::capture(keys);
+        body();
+    }
+
+    #[test]
+    fn keychain_allowlist_uses_trimmed_memory_token_when_env_is_absent() {
+        let token = token_from("  scrubbed-token-dddd  ");
+        let mut asked_for_token = false;
+        let (loaded, missing) =
+            resolve_keychain_env_allowlist("NOETL_INTERNAL_API_TOKEN", Some(&token), |name| {
+                if name == crate::secrets::internal_token::ENV_NAME {
+                    asked_for_token = true;
+                }
+                None
+            });
+        assert!(!asked_for_token, "the token name must not be read from env");
+        assert!(
+            missing.is_empty(),
+            "a configured token resolves: {missing:?}"
+        );
+        assert_eq!(
+            loaded.get("NOETL_INTERNAL_API_TOKEN").map(String::as_str),
+            Some("scrubbed-token-dddd")
+        );
+    }
+
+    #[test]
+    fn keychain_allowlist_omits_token_when_the_name_is_not_listed() {
+        let token = token_from("memory-token-cccc");
+        let (loaded, missing) =
+            resolve_keychain_env_allowlist("TEST_NOETL_KC_OTHER", Some(&token), |_| {
+                Some("other-value".to_string())
+            });
+        assert!(missing.is_empty());
+        assert!(!loaded.contains_key("NOETL_INTERNAL_API_TOKEN"));
+        assert!(
+            !loaded.values().any(|v| v == "memory-token-cccc"),
+            "an unlisted token must not be copied in under another name"
+        );
+        assert_eq!(
+            loaded.get("TEST_NOETL_KC_OTHER").map(String::as_str),
+            Some("other-value")
+        );
+    }
+
+    #[test]
+    fn keychain_allowlist_does_not_fall_back_to_env_when_token_is_none() {
+        let mut asked_for_token = false;
+        let (loaded, missing) =
+            resolve_keychain_env_allowlist("NOETL_INTERNAL_API_TOKEN", None, |name| {
+                if name == crate::secrets::internal_token::ENV_NAME {
+                    asked_for_token = true;
+                }
+                Some("from-env-must-not-win".to_string())
+            });
+        assert!(!asked_for_token);
+        assert!(
+            loaded.is_empty(),
+            "env must not fill an absent token: {loaded:?}"
+        );
+        assert_eq!(missing, vec!["NOETL_INTERNAL_API_TOKEN".to_string()]);
+    }
+
+    #[test]
+    fn keychain_allowlist_loads_other_vars_and_not_file_or_case_variants() {
+        let token = token_from("memory-token-bbbb");
+        let mut looked_up = Vec::new();
+        let (loaded, missing) = resolve_keychain_env_allowlist(
+            "TEST_NOETL_KC_OTHER, NOETL_INTERNAL_API_TOKEN, NOETL_INTERNAL_API_TOKEN_FILE, noetl_internal_api_token",
+            Some(&token),
+            |name| {
+                looked_up.push(name.to_string());
+                match name {
+                    "TEST_NOETL_KC_OTHER" => Some("from-process-env".to_string()),
+                    _ => Some("variant-must-not-become-the-token".to_string()),
+                }
+            },
+        );
+        assert_eq!(
+            looked_up,
+            vec![
+                "TEST_NOETL_KC_OTHER".to_string(),
+                "NOETL_INTERNAL_API_TOKEN_FILE".to_string(),
+                "noetl_internal_api_token".to_string(),
+            ]
+        );
+        assert!(missing.is_empty());
+        assert_eq!(
+            loaded.get("TEST_NOETL_KC_OTHER").map(String::as_str),
+            Some("from-process-env")
+        );
+        assert_eq!(
+            loaded.get("NOETL_INTERNAL_API_TOKEN").map(String::as_str),
+            Some("memory-token-bbbb")
+        );
+        assert_eq!(
+            loaded
+                .get("NOETL_INTERNAL_API_TOKEN_FILE")
+                .map(String::as_str),
+            Some("variant-must-not-become-the-token")
+        );
+        assert_eq!(
+            loaded.get("noetl_internal_api_token").map(String::as_str),
+            Some("variant-must-not-become-the-token")
+        );
+        assert_ne!(
+            loaded
+                .get("NOETL_INTERNAL_API_TOKEN_FILE")
+                .map(String::as_str),
+            Some("memory-token-bbbb")
+        );
+    }
+
+    #[test]
+    fn keychain_allowlist_warns_unresolved_names_without_values() {
+        with_process_env(
+            &[
+                KEYCHAIN_ENV_ALLOWLIST_VAR,
+                "NOETL_INTERNAL_API_TOKEN",
+                "TEST_NOETL_KC_WARN_PRESENT",
+                "TEST_NOETL_KC_WARN_ABSENT",
+            ],
+            || {
+                // SAFETY: both env locks are held, and EnvRestore puts the
+                // previous values back before either lock is released.
+                unsafe {
+                    std::env::set_var(
+                        KEYCHAIN_ENV_ALLOWLIST_VAR,
+                        "TEST_NOETL_KC_WARN_PRESENT,TEST_NOETL_KC_WARN_ABSENT,NOETL_INTERNAL_API_TOKEN",
+                    );
+                    std::env::set_var("TEST_NOETL_KC_WARN_PRESENT", "present-secret-value-zzzz");
+                    std::env::remove_var("TEST_NOETL_KC_WARN_ABSENT");
+                    std::env::set_var("NOETL_INTERNAL_API_TOKEN", "env-token-must-not-appear");
+                }
+
+                let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                let subscriber = NamesOnly {
+                    lines: std::sync::Arc::clone(&lines),
+                };
+                let loaded = tracing::subscriber::with_default(subscriber, || {
+                    load_keychain_env_allowlist(None)
+                });
+
+                assert_eq!(
+                    loaded.get("TEST_NOETL_KC_WARN_PRESENT").map(String::as_str),
+                    Some("present-secret-value-zzzz")
+                );
+                assert!(!loaded.contains_key("NOETL_INTERNAL_API_TOKEN"));
+                assert!(!loaded.contains_key("TEST_NOETL_KC_WARN_ABSENT"));
+                let log = lines.lock().unwrap().join("\n");
+                assert!(
+                    log.contains("TEST_NOETL_KC_WARN_ABSENT"),
+                    "warn must name the missing env var, got {log}"
+                );
+                assert!(
+                    log.contains("NOETL_INTERNAL_API_TOKEN"),
+                    "warn must name the token when none is configured, got {log}"
+                );
+                assert!(
+                    !log.contains("present-secret-value-zzzz"),
+                    "warn must not include a resolved secret, got {log}"
+                );
+                assert!(
+                    !log.contains("env-token-must-not-appear"),
+                    "warn must not include the env token, got {log}"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn executor_new_loads_internal_token_from_the_client() {
+        with_process_env(
+            &[
+                KEYCHAIN_ENV_ALLOWLIST_VAR,
+                "NOETL_INTERNAL_API_TOKEN",
+                "TEST_NOETL_KC_EXEC_OTHER",
+            ],
+            || {
+                // SAFETY: with_process_env holds both locks and restores
+                // before releasing them.
+                unsafe {
+                    std::env::set_var(
+                        KEYCHAIN_ENV_ALLOWLIST_VAR,
+                        "NOETL_INTERNAL_API_TOKEN,TEST_NOETL_KC_EXEC_OTHER",
+                    );
+                    std::env::set_var("NOETL_INTERNAL_API_TOKEN", "env-token-should-not-win-xx");
+                    std::env::set_var("TEST_NOETL_KC_EXEC_OTHER", "from-process-env");
+                }
+                let token = token_from("  client-token-eeee  ");
+                let client =
+                    ControlPlaneClient::with_internal_token("http://127.0.0.1:9", Some(token));
+                let executor = CommandExecutor::new(
+                    client,
+                    "worker-token".to_string(),
+                    "http://127.0.0.1:9".to_string(),
+                    Arc::new(SnowflakeGen::with_node_and_epoch(1, 0)),
+                    test_cache("wkr-test-internal-token"),
+                    crate::state_builder::BuilderMode::Off,
+                    crate::state_builder::SharedWalIndex::new(
+                        crate::state_builder::WalEventIndex::new(),
+                    ),
+                    "nats://localhost:4222".to_string(),
+                );
+                assert_eq!(
+                    executor
+                        .keychain_env
+                        .get("NOETL_INTERNAL_API_TOKEN")
+                        .map(String::as_str),
+                    Some("client-token-eeee")
+                );
+                assert_eq!(
+                    executor
+                        .keychain_env
+                        .get("TEST_NOETL_KC_EXEC_OTHER")
+                        .map(String::as_str),
+                    Some("from-process-env")
+                );
+                assert!(
+                    std::env::var("NOETL_INTERNAL_API_TOKEN").is_ok(),
+                    "loading the keychain must not scrub or rewrite the process env"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn executor_new_does_not_add_an_unlisted_internal_token() {
+        with_process_env(
+            &[
+                KEYCHAIN_ENV_ALLOWLIST_VAR,
+                "NOETL_INTERNAL_API_TOKEN",
+                "TEST_NOETL_KC_EXEC_ONLY",
+            ],
+            || {
+                // SAFETY: with_process_env holds both locks and restores
+                // before releasing them.
+                unsafe {
+                    std::env::set_var(KEYCHAIN_ENV_ALLOWLIST_VAR, "TEST_NOETL_KC_EXEC_ONLY");
+                    std::env::remove_var("NOETL_INTERNAL_API_TOKEN");
+                    std::env::set_var("TEST_NOETL_KC_EXEC_ONLY", "only-other");
+                }
+                let client = ControlPlaneClient::with_internal_token(
+                    "http://127.0.0.1:9",
+                    Some(token_from("unlisted-token-ffff")),
+                );
+                let executor = CommandExecutor::new(
+                    client,
+                    "worker-token".to_string(),
+                    "http://127.0.0.1:9".to_string(),
+                    Arc::new(SnowflakeGen::with_node_and_epoch(1, 0)),
+                    test_cache("wkr-test-unlisted-token"),
+                    crate::state_builder::BuilderMode::Off,
+                    crate::state_builder::SharedWalIndex::new(
+                        crate::state_builder::WalEventIndex::new(),
+                    ),
+                    "nats://localhost:4222".to_string(),
+                );
+                assert!(!executor
+                    .keychain_env
+                    .contains_key("NOETL_INTERNAL_API_TOKEN"));
+                assert!(!executor
+                    .keychain_env
+                    .values()
+                    .any(|v| v == "unlisted-token-ffff"));
+                assert_eq!(
+                    executor
+                        .keychain_env
+                        .get("TEST_NOETL_KC_EXEC_ONLY")
+                        .map(String::as_str),
+                    Some("only-other")
+                );
+            },
+        );
+    }
+
+    /// `*_FILE` hydration, then the startup scrub, then the allow-list.
+    /// The child is a fresh process: `/proc/self/environ` is its initial
+    /// block, which the parent test's environment does not share.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn file_hydrated_internal_token_reaches_keychain_after_scrub() {
+        const CHILD: &str = "NOETL_KEYCHAIN_ALLOWLIST_CHILD";
+        const FILE_SECRET: &str = "kc-file-token-9f3c7a";
+        const DECOY: &str = "decoy-env-token-9aa1";
+        const PLAIN: &str = "plain-allowlist-value";
+        const TEST_NAME: &str =
+            "executor::command::tests::file_hydrated_internal_token_reaches_keychain_after_scrub";
+
+        if std::env::var(CHILD).ok().as_deref() == Some("1") {
+            file_hydrated_allowlist_child(FILE_SECRET, DECOY, PLAIN);
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "kc-allow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("token");
+        std::fs::write(&file, format!("  {FILE_SECRET}\n")).unwrap();
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--exact")
+            .arg(TEST_NAME)
+            .arg("--test-threads=1")
+            .arg("--nocapture")
+            .env_clear()
+            .env(CHILD, "1")
+            .env(crate::secrets::internal_token::ENV_NAME, DECOY)
+            .env(
+                "NOETL_INTERNAL_API_TOKEN_FILE",
+                file.to_str().expect("temp path is utf-8"),
+            )
+            .env(
+                KEYCHAIN_ENV_ALLOWLIST_VAR,
+                "NOETL_INTERNAL_API_TOKEN,TEST_NOETL_KC_PLAIN",
+            )
+            .env("TEST_NOETL_KC_PLAIN", PLAIN);
+        if let Some(ld) = std::env::var_os("LD_LIBRARY_PATH") {
+            cmd.env("LD_LIBRARY_PATH", ld);
+        }
+        let out = cmd.output().expect("spawn keychain allowlist child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && stdout.contains("KEYCHAIN_ALLOWLIST_CHILD_OK"),
+            "status {:?} stdout {stdout} stderr {stderr}",
+            out.status,
+        );
+        assert!(
+            !stdout.contains(FILE_SECRET) && !stderr.contains(FILE_SECRET),
+            "child output echoed the file token"
+        );
+        assert!(
+            !stdout.contains(DECOY) && !stderr.contains(DECOY),
+            "child output echoed the initial env token"
+        );
+
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn file_hydrated_allowlist_child(file_secret: &str, decoy: &str, plain: &str) {
+        let _report = crate::secrets::file_env::hydrate();
+        let token = crate::secrets::internal_token::load_and_scrub()
+            .expect("child: load_and_scrub rejected the token");
+        assert!(
+            token.as_ref().map(InternalApiToken::as_str) == Some(file_secret),
+            "child: hydrate + scrub did not yield the trimmed file token"
+        );
+        let loaded = load_keychain_env_allowlist(token.as_ref());
+        assert_eq!(
+            loaded
+                .get(crate::secrets::internal_token::ENV_NAME)
+                .map(|value| value == file_secret),
+            Some(true),
+            "child: keychain entry missing or not the trimmed file token"
+        );
+        assert_eq!(
+            loaded.get("TEST_NOETL_KC_PLAIN").map(String::as_str),
+            Some(plain),
+            "child: a non-token allow-listed var must still load from the environment"
+        );
+        assert!(
+            std::env::var(crate::secrets::internal_token::ENV_NAME).is_err(),
+            "child: token was put back into the process environment"
+        );
+        let environ = std::fs::read("/proc/self/environ").expect("child: read /proc/self/environ");
+        let contains = |needle: &str| {
+            environ
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        };
+        assert!(
+            !contains(file_secret),
+            "child: file token still in /proc/self/environ"
+        );
+        assert!(
+            !contains(decoy),
+            "child: initial env token still in /proc/self/environ"
+        );
+        println!("KEYCHAIN_ALLOWLIST_CHILD_OK");
+    }
+
+    struct NamesOnly {
+        lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl tracing::Subscriber for NamesOnly {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.level() <= &tracing::Level::WARN
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut buf = String::new();
+            event.record(&mut FieldDump(&mut buf));
+            let line = format!(
+                "{} {} {}",
+                event.metadata().level(),
+                event.metadata().target(),
+                buf
+            );
+            self.lines.lock().unwrap().push(line);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    struct FieldDump<'a>(&'a mut String);
+
+    impl tracing::field::Visit for FieldDump<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write;
+            let _ = write!(self.0, "{}={:?};", field.name(), value);
+        }
     }
 
     /// Build a test-isolated cache with a unique namespace so
@@ -7184,6 +7729,36 @@ mod tests {
         assert!(values.iter().any(|v| v == "sk-live-known-value"));
         assert!(!values.iter().any(|v| v == "short"));
         assert!(!values.iter().any(|v| v == "tiny"));
+    }
+
+    /// The internal token rides in `ctx.secrets` under its env name. At or
+    /// above 8 bytes it is scrubbed with every other secret. Below that
+    /// floor it is omitted, and the scrubber would drop it anyway — a
+    /// 1-character needle is why the floor exists.
+    #[test]
+    fn known_secret_values_scrub_internal_token_only_at_the_shared_floor() {
+        let mut long = ExecutionContext::new(1, "step", "http://localhost");
+        long.set_secret("NOETL_INTERNAL_API_TOKEN", "internal-token-value");
+        let values = known_secret_values(&long);
+        assert!(values.iter().any(|v| v == "internal-token-value"));
+        let refs: Vec<&str> = values.iter().map(String::as_str).collect();
+        let out = crate::scrub::scrub_secrets_in_text(
+            "auth failed internal-token-value for the step",
+            &refs,
+        );
+        assert!(!out.contains("internal-token-value"), "{out}");
+        assert!(out.contains("auth failed"), "{out}");
+
+        let mut short = ExecutionContext::new(1, "step", "http://localhost");
+        short.set_secret("NOETL_INTERNAL_API_TOKEN", "abc");
+        short.set_secret("x", "z");
+        let values = known_secret_values(&short);
+        assert!(
+            values.is_empty(),
+            "sub-8-byte secrets, including a short internal token, stay out: {values:?}"
+        );
+        let untouched = crate::scrub::scrub_secrets_in_text("abc z stay", &["abc", "z"]);
+        assert_eq!(untouched.as_ref(), "abc z stay");
     }
 
     #[test]
