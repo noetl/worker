@@ -1952,9 +1952,11 @@ mod tests_sink_state {
         let _g = crate::secrets::internal_token::PROCESS_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::secrets::internal_token::EnvRestore::capture(&[
+            crate::secrets::internal_token::ENV_NAME,
+        ]);
         let env_secret = "env-sink-token-must-not-be-sent";
         let explicit = "explicit-sink-token";
-        let prev = std::env::var(crate::secrets::internal_token::ENV_NAME).ok();
         unsafe { std::env::set_var(crate::secrets::internal_token::ENV_NAME, env_secret) };
 
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2015,11 +2017,6 @@ mod tests_sink_state {
                 "{header:?}"
             );
         });
-
-        match prev {
-            Some(v) => unsafe { std::env::set_var(crate::secrets::internal_token::ENV_NAME, v) },
-            None => unsafe { std::env::remove_var(crate::secrets::internal_token::ENV_NAME) },
-        }
     }
 
     /// noetl/ai-meta#199 Slice A — the URL segment and the metric label come

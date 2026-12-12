@@ -201,8 +201,11 @@ impl std::fmt::Debug for MaterializerConfig {
             .field("nats_password", &nats_password)
             .field("stream", &self.stream)
             .field("consumer", &self.consumer)
-            .field("server_url", &self.server_url)
-            .field("internal_token", &Some(&self.internal_token))
+            .field(
+                "server_url",
+                &crate::scrub::redact_url_for_log(&self.server_url),
+            )
+            .field("internal_token", &self.internal_token)
             .field("batch", &self.batch)
             .field("timeout_ms", &self.timeout_ms)
             .field("idle_sleep", &self.idle_sleep)
@@ -1455,6 +1458,11 @@ or update on table \"event_2026_q3\" violates foreign key constraint \"event_cat
 
     #[test]
     fn enabled_reads_truthy() {
+        let _g = crate::secrets::internal_token::PROCESS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore =
+            crate::secrets::internal_token::EnvRestore::capture(&["NOETL_MATERIALIZER_ENABLED"]);
         std::env::set_var("NOETL_MATERIALIZER_ENABLED", "true");
         assert!(enabled());
         std::env::set_var("NOETL_MATERIALIZER_ENABLED", "0");
@@ -1616,7 +1624,7 @@ mod internal_token_tests {
             nats_password: Some(password.into()),
             stream: "s".into(),
             consumer: "c".into(),
-            server_url: "http://server".into(),
+            server_url: "http://control.example/api?access=materializer-secret-token".into(),
             internal_token: crate::secrets::internal_token::normalize(Some(secret))
                 .unwrap()
                 .unwrap(),
@@ -1630,7 +1638,15 @@ mod internal_token_tests {
         };
         let rendered = format!("{cfg:?}");
         assert!(
-            rendered.contains("internal_token: Some(\"[REDACTED]\")"),
+            rendered.contains("internal_token: \"[REDACTED]\""),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("internal_token: Some("),
+            "a non-Option token must not render as Some: {rendered}"
+        );
+        assert!(
+            rendered.contains("http://control.example/***"),
             "{rendered}"
         );
         assert!(
@@ -1648,15 +1664,17 @@ mod internal_token_tests {
         let _g = crate::secrets::internal_token::PROCESS_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::secrets::internal_token::EnvRestore::capture(&[
+            "NOETL_MATERIALIZER_ENABLED",
+            "NOETL_MATERIALIZER_SOURCE",
+            crate::secrets::internal_token::ENV_NAME,
+        ]);
         let secret = "materializer-explicit-token";
         let env_secret = "materializer-env-token-must-not-win";
         let token = crate::secrets::internal_token::normalize(Some(secret))
             .unwrap()
             .unwrap();
         let worker = WorkerConfig::default();
-        let prev_enabled = std::env::var("NOETL_MATERIALIZER_ENABLED").ok();
-        let prev_source = std::env::var("NOETL_MATERIALIZER_SOURCE").ok();
-        let prev_token = std::env::var(crate::secrets::internal_token::ENV_NAME).ok();
         unsafe {
             std::env::set_var("NOETL_MATERIALIZER_ENABLED", "true");
             std::env::set_var("NOETL_MATERIALIZER_SOURCE", "ehdb");
@@ -1687,16 +1705,5 @@ mod internal_token_tests {
         assert!(MaterializerConfig::from_env(&worker, Some(&token))
             .unwrap()
             .is_none());
-
-        restore("NOETL_MATERIALIZER_ENABLED", prev_enabled);
-        restore("NOETL_MATERIALIZER_SOURCE", prev_source);
-        restore(crate::secrets::internal_token::ENV_NAME, prev_token);
-    }
-
-    fn restore(key: &str, prev: Option<String>) {
-        match prev {
-            Some(v) => unsafe { std::env::set_var(key, v) },
-            None => unsafe { std::env::remove_var(key) },
-        }
     }
 }

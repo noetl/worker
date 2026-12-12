@@ -143,8 +143,11 @@ impl ProjectorConfig {
 impl std::fmt::Debug for ProjectorConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProjectorConfig")
-            .field("server_url", &self.server_url)
-            .field("internal_token", &Some(&self.internal_token))
+            .field(
+                "server_url",
+                &crate::scrub::redact_url_for_log(&self.server_url),
+            )
+            .field("internal_token", &self.internal_token)
             .field("batch", &self.batch)
             .field("idle_sleep", &self.idle_sleep)
             .field("error_backoff", &self.error_backoff)
@@ -508,6 +511,9 @@ mod tests {
     /// ⭐ Default OFF — the whole blast-radius argument rests on this.
     #[test]
     fn the_projector_is_off_unless_deliberately_enabled() {
+        let _g = crate::secrets::internal_token::PROCESS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if std::env::var("NOETL_PROJECTOR_ENABLED").is_ok() {
             return; // set in this environment; the default is not observable
         }
@@ -719,7 +725,7 @@ mod tests {
     fn debug_redacts_the_token() {
         let secret = "projector-secret-token";
         let cfg = ProjectorConfig {
-            server_url: "http://server".into(),
+            server_url: "http://control.example/api?access=projector-secret-token".into(),
             internal_token: crate::secrets::internal_token::normalize(Some(secret))
                 .unwrap()
                 .unwrap(),
@@ -732,7 +738,15 @@ mod tests {
         };
         let rendered = format!("{cfg:?}");
         assert!(
-            rendered.contains("internal_token: Some(\"[REDACTED]\")"),
+            rendered.contains("internal_token: \"[REDACTED]\""),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("internal_token: Some("),
+            "a non-Option token must not render as Some: {rendered}"
+        );
+        assert!(
+            rendered.contains("http://control.example/***"),
             "{rendered}"
         );
         assert!(!rendered.contains(secret), "{rendered}");
@@ -752,7 +766,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let worker = WorkerConfig::default();
-        let prev = EnvRestore::capture(&[
+        let _prev = crate::secrets::internal_token::EnvRestore::capture(&[
             "NOETL_PROJECTOR_ENABLED",
             "NOETL_EVENT_BUS_CLAIM_ADDR",
             "NOETL_PROJECTOR_GROUP",
@@ -790,33 +804,5 @@ mod tests {
                 .is_none(),
             "disabled projector ignores a token it was given"
         );
-        prev.restore();
-    }
-
-    struct EnvRestore {
-        saved: Vec<(&'static str, Option<String>)>,
-    }
-
-    impl EnvRestore {
-        fn capture(keys: &[&'static str]) -> Self {
-            Self {
-                saved: keys.iter().map(|k| (*k, std::env::var(k).ok())).collect(),
-            }
-        }
-
-        fn restore(&self) {
-            for (k, prev) in &self.saved {
-                match prev {
-                    Some(v) => unsafe { std::env::set_var(k, v) },
-                    None => unsafe { std::env::remove_var(k) },
-                }
-            }
-        }
-    }
-
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            self.restore();
-        }
     }
 }
