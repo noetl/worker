@@ -9,18 +9,15 @@
 //! hydrating a variable no worker reads would be a capability nobody asked for
 //! and a wider surface to reason about.
 //!
-//! # Why hydration rather than editing the read sites
+//! # Why hydration still writes the environment
 //!
-//! The token is read in two places, and both are `std::env::var`:
-//!
-//! ```text
-//! src/client/tls.rs:89       bearer for the control-plane client
-//! src/materializer.rs:120    bearer for the internal API
-//! ```
-//!
-//! Patching both would work today and silently miss the third one someone adds
-//! later. Hydrating the process environment before anything reads it covers
-//! every present and future consumer, including any that arrives via `envy`.
+//! The file has to win over an existing env value before anything captures the
+//! token. [`hydrate`] does that write, and [`super::internal_token::load_and_scrub`]
+//! is the single read: it normalises the value and removes
+//! `NOETL_INTERNAL_API_TOKEN` from the process environment before the runtime
+//! starts. Consumers receive the resolved token as a parameter. They do not
+//! call `std::env::var` for it — a later reader added against the environment
+//! would see it unset, which is the point.
 //!
 //! # Inert by default
 //!
@@ -35,7 +32,7 @@ use std::path::Path;
 /// The variable this hydrates. A fixed single entry rather than a pattern scan:
 /// an allowlist cannot be widened by an unrelated variable that happens to end
 /// in `_FILE`.
-pub const HYDRATED: [&str; 1] = ["NOETL_INTERNAL_API_TOKEN"];
+pub const HYDRATED: [&str; 1] = [super::internal_token::ENV_NAME];
 
 /// Where the value came from. Never carries the value itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,12 +75,15 @@ pub fn decide(file_var: Option<&str>, file_contents: Option<&str>) -> Source {
 ///
 /// # Safety
 ///
-/// Calls `std::env::set_var`, which is `unsafe` because concurrent readers race
-/// it. This MUST run at the very top of `main`, before any thread is spawned and
-/// before `tls.rs` or `materializer.rs` read the token. That is the whole
-/// contract, and it is why this is one early call rather than something lazy.
-/// The placement guard in the tests pins the call site so a later refactor
-/// cannot quietly move it after the runtime starts.
+/// Calls `std::env::set_var`, which is `unsafe` in Rust 2024 because concurrent
+/// readers race it (edition 2021 still accepts the call without an `unsafe`
+/// block; the race is the same). This MUST run at the very top of `main`,
+/// before any thread is spawned. [`super::internal_token::load_and_scrub`]
+/// then takes the value back out of the environment, still before the runtime
+/// starts — hydration's `set_var` is only the file-vs-env resolution step, not
+/// the long-term home of the secret. The placement guard in the tests pins
+/// both call sites so a later refactor cannot quietly move them after the
+/// runtime starts.
 pub fn hydrate() -> Vec<(&'static str, Source)> {
     let mut out = Vec::with_capacity(HYDRATED.len());
     for var in HYDRATED {
@@ -102,6 +102,14 @@ pub fn hydrate() -> Vec<(&'static str, Source)> {
                 // not part of the secret; a bearer token with `\n` appended
                 // fails auth in a way that looks like a wrong value rather than
                 // a formatting bug.
+                //
+                // Zero the value `getenv` still points at before `set_var`.
+                // On glibc, `setenv` hangs a new heap string off the `environ`
+                // slot and leaves the previous bytes in the initial block that
+                // `/proc/<pid>/environ` reads. Zeroing afterwards only clears
+                // the heap copy.
+                #[cfg(unix)]
+                super::internal_token::zero_current_environ_value(var);
                 // SAFETY: see the contract above — called before any thread.
                 unsafe { std::env::set_var(var, c.trim_end_matches(['\n', '\r'])) };
             }
@@ -162,39 +170,50 @@ mod tests {
         assert_eq!(HYDRATED, ["NOETL_INTERNAL_API_TOKEN"]);
     }
 
-    /// `hydrate()` must run before anything reads the token. Pinned as a source
-    /// check because moving it after the runtime starts is both a data race and
-    /// a silently wrong config.
+    /// `hydrate()` must run before the scrub reads the token, and both must run
+    /// before the runtime. Pinned as a source check because moving either after
+    /// the runtime starts is a data race (`set_var` / `remove_var` are unsafe
+    /// in Rust 2024) and a silently wrong config.
     #[test]
     fn hydrate_is_called_at_the_top_of_main() {
         let src = include_str!("../main.rs");
         let body_start = src
-            .find("async fn main")
-            .expect("main.rs must define async fn main");
+            .find("fn main()")
+            .expect("main.rs must define fn main()");
         let body = &src[body_start..];
         let call = body
             .find("file_env::hydrate()")
             .expect("main() must call file_env::hydrate()");
-        // Anything that reads configuration must come after it.
+        let scrub = body
+            .find("internal_token::load_and_scrub()")
+            .expect("main() must scrub the token after hydration");
+        assert!(
+            call < scrub,
+            "hydrate() must run before load_and_scrub() so a *_FILE value is \
+             the one that is read and then removed"
+        );
+        // Anything that reads configuration must come after the scrub. The
+        // token is no longer in the environment by then; `from_env` must not
+        // be what reads it.
         //
         // ⚠ `envy::` is written as `envy::prefixed`: the bare substring also
         // matches `dotenvy::`, which sits near the top of main, so the naive
         // pattern fails on correct code. Learned on the server twin.
         for reader in ["WorkerConfig::from_env", "envy::prefixed"] {
             if let Some(at) = body.find(reader) {
-                assert!(
-                    call < at,
-                    "hydrate() must run before {reader} — it is what puts the \
-                     token in the environment that {reader} then reads"
-                );
+                assert!(call < at, "hydrate() must run before {reader}");
+                assert!(scrub < at, "load_and_scrub() must run before {reader}");
             }
         }
     }
 
     /// Tests here mutate PROCESS-GLOBAL env. `cargo test` does NOT serialise
-    /// tests, so without this lock they race each other and the surrounding
-    /// suite.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// tests, so without this lock they race the scrub tests and each other.
+    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::secrets::internal_token::PROCESS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     /// ⚠ THE PRECEDENCE PROOF — the property the whole migration rests on: when
     /// both a file and an env value are present, the FILE must win.
@@ -202,21 +221,27 @@ mod tests {
     /// This lives here rather than in kind because kind cannot show it. The
     /// kind control plane does not enforce the internal API token (a bogus
     /// bearer returns 200), so a worker started with a deliberately wrong token
-    /// registers happily and proves nothing. And `/proc/<pid>/environ` is a
-    /// snapshot taken at exec time — it does not reflect `setenv` made by the
-    /// process, so reading it back would show the ORIGINAL value however well
-    /// hydration worked. Both roads lead to a confident wrong answer; this one
-    /// is decisive.
+    /// registers happily and proves nothing. `/proc/<pid>/environ` reads the
+    /// live initial environment block, not a snapshot frozen at exec and not
+    /// libc's `environ` pointer array: `setenv` that replaces the pointer does
+    /// not update those bytes, while an in-place overwrite does. This test
+    /// therefore reads `std::env::var` after `hydrate`, which is the value the
+    /// process will actually send.
     #[test]
     fn the_file_value_wins_over_an_existing_env_value() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = env_lock();
+        let _restore = crate::secrets::internal_token::EnvRestore::capture(&[
+            "NOETL_INTERNAL_API_TOKEN",
+            "NOETL_INTERNAL_API_TOKEN_FILE",
+        ]);
         let var = HYDRATED[0];
         let dir = std::env::temp_dir().join(format!("fe-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("token");
         std::fs::write(&path, "FILE-VALUE\n").unwrap();
 
-        // SAFETY: guarded by ENV_LOCK; restored below.
+        // SAFETY: guarded by PROCESS_ENV_LOCK; EnvRestore puts the previous
+        // values back, including if an assertion fails.
         unsafe {
             std::env::set_var(var, "ENV-VALUE");
             std::env::set_var(format!("{var}_FILE"), path.to_str().unwrap());
@@ -230,10 +255,6 @@ mod tests {
             "the file must OVERWRITE the env value, and its trailing newline              must be trimmed — a bearer with \\n appended fails auth in a way              that looks like a wrong token rather than a formatting bug"
         );
 
-        unsafe {
-            std::env::remove_var(format!("{var}_FILE"));
-            std::env::remove_var(var);
-        }
         let _ = std::fs::remove_file(&path);
     }
 
@@ -241,9 +262,14 @@ mod tests {
     /// exactly as it is.
     #[test]
     fn an_existing_env_value_is_untouched_when_no_file_is_configured() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = env_lock();
+        let _restore = crate::secrets::internal_token::EnvRestore::capture(&[
+            "NOETL_INTERNAL_API_TOKEN",
+            "NOETL_INTERNAL_API_TOKEN_FILE",
+        ]);
         let var = HYDRATED[0];
-        // SAFETY: guarded by ENV_LOCK; restored below.
+        // SAFETY: guarded by PROCESS_ENV_LOCK; EnvRestore puts the previous
+        // values back, including if an assertion fails.
         unsafe {
             std::env::set_var(var, "ENV-VALUE");
             std::env::remove_var(format!("{var}_FILE"));
@@ -251,16 +277,20 @@ mod tests {
         let out = hydrate();
         assert_eq!(out[0].1, Source::Env);
         assert_eq!(std::env::var(var).unwrap(), "ENV-VALUE");
-        unsafe { std::env::remove_var(var) };
     }
 
     /// An unusable file must leave the env value intact — the fallback has to be
     /// real, not just reported.
     #[test]
     fn an_unusable_file_leaves_the_env_value_intact() {
-        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = env_lock();
+        let _restore = crate::secrets::internal_token::EnvRestore::capture(&[
+            "NOETL_INTERNAL_API_TOKEN",
+            "NOETL_INTERNAL_API_TOKEN_FILE",
+        ]);
         let var = HYDRATED[0];
-        // SAFETY: guarded by ENV_LOCK; restored below.
+        // SAFETY: guarded by PROCESS_ENV_LOCK; EnvRestore puts the previous
+        // values back, including if an assertion fails.
         unsafe {
             std::env::set_var(var, "ENV-VALUE");
             std::env::set_var(format!("{var}_FILE"), "/definitely/not/here");
@@ -272,10 +302,6 @@ mod tests {
             "ENV-VALUE",
             "fallback must preserve the env value, not clear it"
         );
-        unsafe {
-            std::env::remove_var(format!("{var}_FILE"));
-            std::env::remove_var(var);
-        }
     }
 
     /// The guard above must be able to fail; a source check that can only pass

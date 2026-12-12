@@ -3,15 +3,16 @@
 //! Runs a worker that receives commands over the EHDB command bus and
 //! executes tools.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use noetl_worker::scrub::redact_url_for_log;
+use noetl_worker::secrets::internal_token::InternalApiToken;
 use noetl_worker::{SubscriptionRuntime, Worker, WorkerConfig};
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Initialize tracing
+fn main() -> Result<()> {
+    // Initialize tracing before hydration so a bad `*_FILE` is visible.
+    // The subscriber does not spawn threads.
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -20,15 +21,36 @@ async fn main() -> Result<()> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    // Load environment variables
+    // Load environment variables. `dotenvy` may set the internal token from a
+    // `.env` file; file hydration below overrides that when `*_FILE` is set.
     dotenvy::dotenv().ok();
 
     // noetl/ai-meta#267 Tier 2 — hydrate NOETL_INTERNAL_API_TOKEN from
-    // NOETL_INTERNAL_API_TOKEN_FILE, BEFORE any thread spawns and before
-    // client/tls.rs or materializer.rs read it.  Inert unless the *_FILE
-    // variable is set.  Placement is pinned by
-    // secrets::file_env::tests::hydrate_is_called_at_the_top_of_main.
+    // NOETL_INTERNAL_API_TOKEN_FILE. Inert unless the *_FILE variable is set.
+    // Placement is pinned by secrets::file_env::tests::hydrate_is_called_at_the_top_of_main.
     let secret_sources = noetl_worker::secrets::file_env::hydrate();
+
+    // Single read of NOETL_INTERNAL_API_TOKEN. On Unix the value bytes are
+    // overwritten in place before `remove_var`, which only drops libc's
+    // pointer; `hydrate` above did the same overwrite before any `set_var`,
+    // so a dual-run file value does not leave the original stack bytes in
+    // `/proc/<pid>/environ`. `remove_var` is unsafe in Rust 2024: it races
+    // any other thread calling `getenv`. This runs before the multi-thread
+    // runtime exists, while the process is still single-threaded. The resolved
+    // token is passed into the worker; nothing later reads it from `std::env`.
+    let internal_token = noetl_worker::secrets::internal_token::load_and_scrub()?;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("worker: failed to build the tokio runtime")?;
+    runtime.block_on(run(secret_sources, internal_token))
+}
+
+async fn run(
+    secret_sources: Vec<(&'static str, noetl_worker::secrets::file_env::Source)>,
+    internal_token: Option<InternalApiToken>,
+) -> Result<()> {
     for (var, source) in &secret_sources {
         noetl_worker::metrics::record_secret_source(var, source.as_str());
         tracing::info!(
@@ -38,7 +60,8 @@ async fn main() -> Result<()> {
         );
     }
 
-    // Load configuration
+    // Load configuration. This does not read NOETL_INTERNAL_API_TOKEN; the
+    // scrub above already removed it.
     let config = WorkerConfig::from_env()?;
 
     // Handle shutdown signals.  Kubernetes terminates pods with SIGTERM, so
@@ -81,7 +104,7 @@ async fn main() -> Result<()> {
             subscription_path = %std::env::var("NOETL_SUBSCRIPTION_PATH").unwrap_or_default(),
             "Starting NoETL Subscription Runtime (Mode B)"
         );
-        let runtime = SubscriptionRuntime::new(&config)?;
+        let runtime = SubscriptionRuntime::new(&config, internal_token)?;
         if let Err(e) = runtime.run(shutdown).await {
             tracing::error!(error = %noetl_worker::scrub::error_for_log(e.as_ref()), "Subscription runtime error");
             return Err(e);
@@ -98,7 +121,7 @@ async fn main() -> Result<()> {
     );
 
     // Create and run worker
-    let worker = Worker::new(config).await?;
+    let worker = Worker::new(config, internal_token).await?;
 
     let run = worker.run();
     tokio::pin!(run);

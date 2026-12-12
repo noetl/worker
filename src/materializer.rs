@@ -74,8 +74,9 @@ pub struct MaterializerConfig {
     pub consumer: String,
     /// Control-plane base URL for `events/project`.
     pub server_url: String,
-    /// Bearer for the internal API (`NOETL_INTERNAL_API_TOKEN`).
-    pub internal_token: String,
+    /// Bearer for the internal API. Passed in from startup; this config does
+    /// not read `NOETL_INTERNAL_API_TOKEN` from the environment.
+    pub internal_token: crate::secrets::internal_token::InternalApiToken,
     pub batch: u32,
     pub timeout_ms: u64,
     pub idle_sleep: Duration,
@@ -112,18 +113,24 @@ impl MaterializerConfig {
     /// the materializer is disabled; `Err` when it's enabled but missing a
     /// hard requirement (the internal token), so a misconfigured system pool
     /// fails loud instead of silently not materializing.
-    pub fn from_env(worker: &WorkerConfig) -> Result<Option<Self>> {
+    ///
+    /// `internal_token` is the value startup scrubbed out of the environment.
+    /// `None` — unset, empty, or whitespace-only — is the same missing token
+    /// the projector rejects, via [`crate::secrets::internal_token::require`].
+    /// An invalid header value never reaches here: startup already returned
+    /// that error.
+    pub fn from_env(
+        worker: &WorkerConfig,
+        internal_token: Option<&crate::secrets::internal_token::InternalApiToken>,
+    ) -> Result<Option<Self>> {
         if !enabled() {
             return Ok(None);
         }
 
-        let internal_token = std::env::var("NOETL_INTERNAL_API_TOKEN")
-            .ok()
-            .filter(|t| !t.trim().is_empty())
-            .context(
-                "NOETL_MATERIALIZER_ENABLED is set but NOETL_INTERNAL_API_TOKEN is empty — \
-                 the materializer needs it to call /api/internal/events/project",
-            )?;
+        let internal_token = crate::secrets::internal_token::require(internal_token).context(
+            "NOETL_MATERIALIZER_ENABLED is set but NOETL_INTERNAL_API_TOKEN is empty — \
+             the materializer needs it to call /api/internal/events/project",
+        )?;
 
         let (nats_url, nats_user, nats_password) = parse_nats_credentials(&worker.nats_url);
 
@@ -179,6 +186,34 @@ impl MaterializerConfig {
         cfg.insert("consumer".into(), serde_json::json!(self.consumer));
         serde_json::from_value(serde_json::Value::Object(cfg))
             .context("materializer source config invalid")
+    }
+}
+
+impl std::fmt::Debug for MaterializerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The NATS password is a credential that rides along in this struct.
+        // Debug of the token is the audit target; printing the password beside
+        // a redacted token would defeat the point of the impl.
+        let nats_password = self.nats_password.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("MaterializerConfig")
+            .field("nats_url", &self.nats_url)
+            .field("nats_user", &self.nats_user)
+            .field("nats_password", &nats_password)
+            .field("stream", &self.stream)
+            .field("consumer", &self.consumer)
+            .field(
+                "server_url",
+                &crate::scrub::redact_url_for_log(&self.server_url),
+            )
+            .field("internal_token", &self.internal_token)
+            .field("batch", &self.batch)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("idle_sleep", &self.idle_sleep)
+            .field("error_backoff", &self.error_backoff)
+            .field("source_mode", &self.source_mode)
+            .field("event_claim_addr", &self.event_claim_addr)
+            .field("fault_fail_first", &self.fault_fail_first)
+            .finish()
     }
 }
 
@@ -1423,6 +1458,11 @@ or update on table \"event_2026_q3\" violates foreign key constraint \"event_cat
 
     #[test]
     fn enabled_reads_truthy() {
+        let _g = crate::secrets::internal_token::PROCESS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore =
+            crate::secrets::internal_token::EnvRestore::capture(&["NOETL_MATERIALIZER_ENABLED"]);
         std::env::set_var("NOETL_MATERIALIZER_ENABLED", "true");
         assert!(enabled());
         std::env::set_var("NOETL_MATERIALIZER_ENABLED", "0");
@@ -1567,5 +1607,103 @@ mod t3_source_tests {
             3,
             "group member ids must not collide: {ids:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod internal_token_tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_the_token_and_the_nats_password() {
+        let secret = "materializer-secret-token";
+        let password = "materializer-nats-password";
+        let cfg = MaterializerConfig {
+            nats_url: "nats://host:4222".into(),
+            nats_user: Some("user".into()),
+            nats_password: Some(password.into()),
+            stream: "s".into(),
+            consumer: "c".into(),
+            server_url: "http://control.example/api?access=materializer-secret-token".into(),
+            internal_token: crate::secrets::internal_token::normalize(Some(secret))
+                .unwrap()
+                .unwrap(),
+            batch: 1,
+            timeout_ms: 1,
+            idle_sleep: Duration::from_millis(1),
+            error_backoff: Duration::from_millis(1),
+            source_mode: crate::event_bus::EventSourceMode::Ehdb,
+            event_claim_addr: None,
+            fault_fail_first: 0,
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(
+            rendered.contains("internal_token: \"[REDACTED]\""),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("internal_token: Some("),
+            "a non-Option token must not render as Some: {rendered}"
+        );
+        assert!(
+            rendered.contains("http://control.example/***"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("nats_password: Some(\"[REDACTED]\")"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!rendered.contains(password), "{rendered}");
+    }
+
+    /// `None` is missing, for the materializer and the projector alike. A value
+    /// left in the environment must not be read — startup already removed it.
+    #[test]
+    fn from_env_uses_the_passed_token_and_rejects_none_when_enabled() {
+        let _g = crate::secrets::internal_token::PROCESS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _restore = crate::secrets::internal_token::EnvRestore::capture(&[
+            "NOETL_MATERIALIZER_ENABLED",
+            "NOETL_MATERIALIZER_SOURCE",
+            crate::secrets::internal_token::ENV_NAME,
+        ]);
+        let secret = "materializer-explicit-token";
+        let env_secret = "materializer-env-token-must-not-win";
+        let token = crate::secrets::internal_token::normalize(Some(secret))
+            .unwrap()
+            .unwrap();
+        let worker = WorkerConfig::default();
+        unsafe {
+            std::env::set_var("NOETL_MATERIALIZER_ENABLED", "true");
+            std::env::set_var("NOETL_MATERIALIZER_SOURCE", "ehdb");
+            std::env::set_var(crate::secrets::internal_token::ENV_NAME, env_secret);
+        }
+
+        let err = MaterializerConfig::from_env(&worker, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NOETL_INTERNAL_API_TOKEN is empty"), "{err}");
+        assert!(!err.contains(env_secret), "{err}");
+
+        let built = MaterializerConfig::from_env(&worker, Some(&token))
+            .unwrap()
+            .expect("enabled materializer");
+        assert_eq!(built.internal_token.as_str(), secret);
+        let rendered = format!("{built:?}");
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!rendered.contains(env_secret), "{rendered}");
+
+        unsafe { std::env::remove_var("NOETL_MATERIALIZER_ENABLED") };
+        assert!(
+            MaterializerConfig::from_env(&worker, None)
+                .unwrap()
+                .is_none(),
+            "disabled materializer must not require a token"
+        );
+        assert!(MaterializerConfig::from_env(&worker, Some(&token))
+            .unwrap()
+            .is_none());
     }
 }
