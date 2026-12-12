@@ -77,9 +77,13 @@ pub struct Worker {
 
 impl Worker {
     /// Create a new worker.
-    pub async fn new(config: WorkerConfig) -> Result<Self> {
-        // Create HTTP client
-        let client = ControlPlaneClient::new(&config.server_url);
+    pub async fn new(
+        config: WorkerConfig,
+        internal_token: Option<crate::secrets::internal_token::InternalApiToken>,
+    ) -> Result<Self> {
+        // Create HTTP client. The token was scrubbed from the environment in
+        // `main` and is passed in; `ControlPlaneClient` does not read it back.
+        let client = ControlPlaneClient::with_internal_token(&config.server_url, internal_token);
 
         // ⚠⚠ noetl/ai-meta#469 — bind `/metrics` FIRST, before the EHDB writer
         // hosts below.
@@ -469,16 +473,18 @@ impl Worker {
         // and is the sole noetl.event writer under PUBLISH_ONLY — acking each
         // batch only after events/project durably inserts it, so a transient
         // failure redelivers instead of losing events.  Default off.
-        let materializer_handle =
-            match crate::materializer::MaterializerConfig::from_env(&self.config) {
-                Ok(Some(cfg)) => Some(crate::materializer::spawn(cfg)),
-                Ok(None) => None,
-                Err(e) => {
-                    // Enabled-but-misconfigured: fail loud rather than silently
-                    // not materializing under the sole-writer gate.
-                    return Err(e);
-                }
-            };
+        let materializer_handle = match crate::materializer::MaterializerConfig::from_env(
+            &self.config,
+            self.client.internal_token(),
+        ) {
+            Ok(Some(cfg)) => Some(crate::materializer::spawn(cfg)),
+            Ok(None) => None,
+            Err(e) => {
+                // Enabled-but-misconfigured: fail loud rather than silently
+                // not materializing under the sole-writer gate.
+                return Err(e);
+            }
+        };
 
         // Start the CQRS projector (noetl/server#203 phase 2b-2) when enabled
         // (system worker pool only).  A SEPARATE events-feed consumer group from
@@ -494,7 +500,10 @@ impl Worker {
         // task nobody reads: a projector that reports healthy and advances
         // nothing is exactly what would let the orchestrator stop self-writing
         // the snapshot with nothing writing in its place.
-        let projector_handle = match crate::projector::ProjectorConfig::from_env(&self.config) {
+        let projector_handle = match crate::projector::ProjectorConfig::from_env(
+            &self.config,
+            self.client.internal_token(),
+        ) {
             Ok(Some(cfg)) => Some(crate::projector::spawn(cfg)),
             Ok(None) => None,
             Err(e) => return Err(e),
@@ -1783,9 +1792,13 @@ mod startup_order_tests {
     #[test]
     fn the_election_is_spawned_before_the_ehdb_writer_hosts() {
         let src = include_str!("worker.rs");
+        // The signature is wrapped, so match the introducer rather than one
+        // historical parameter list. The first hit is the function; the copy
+        // of this needle inside the test sits later in the file.
+        let marker = "pub async fn new(";
         let new_fn = src
-            .split("pub async fn new(config: WorkerConfig)")
-            .nth(1)
+            .find(marker)
+            .map(|at| &src[at + marker.len()..])
             .expect("Worker::new not found — this guard would be vacuous");
         let body: String = new_fn
             .lines()
@@ -1822,9 +1835,13 @@ mod startup_order_tests {
     #[test]
     fn metrics_binds_before_the_ehdb_writer_hosts() {
         let src = include_str!("worker.rs");
+        // The signature is wrapped, so match the introducer rather than one
+        // historical parameter list. The first hit is the function; the copy
+        // of this needle inside the test sits later in the file.
+        let marker = "pub async fn new(";
         let new_fn = src
-            .split("pub async fn new(config: WorkerConfig)")
-            .nth(1)
+            .find(marker)
+            .map(|at| &src[at + marker.len()..])
             .expect("Worker::new not found — this guard would be vacuous");
         let body: String = new_fn
             .lines()

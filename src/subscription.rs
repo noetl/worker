@@ -374,13 +374,16 @@ pub struct SubscriptionRuntime {
 
 impl SubscriptionRuntime {
     /// Build the runtime from worker config + `NOETL_SUBSCRIPTION_PATH`.
-    pub fn new(worker_cfg: &WorkerConfig) -> Result<Self> {
+    pub fn new(
+        worker_cfg: &WorkerConfig,
+        internal_token: Option<crate::secrets::internal_token::InternalApiToken>,
+    ) -> Result<Self> {
         let subscription_path = std::env::var("NOETL_SUBSCRIPTION_PATH").context(
             "WORKER_MODE=subscription requires NOETL_SUBSCRIPTION_PATH (the kind: Subscription \
              catalog path to activate)",
         )?;
         Ok(Self {
-            client: ControlPlaneClient::new(&worker_cfg.server_url),
+            client: ControlPlaneClient::with_internal_token(&worker_cfg.server_url, internal_token),
             worker_id: worker_cfg.worker_id.clone(),
             subscription_path,
             metrics_bind: worker_cfg.metrics_bind.clone(),

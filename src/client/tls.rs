@@ -76,20 +76,19 @@ pub fn resolve(
 
 /// Build the worker's control-plane HTTP client, applying mTLS when configured.
 ///
-/// Reads the environment once.  With no TLS env set this is a plain client
-/// (identical to the prior behaviour); otherwise it presents a client identity
-/// and/or trusts a private CA.  Errors are fatal for a worker that must reach
-/// an mTLS server — the caller fails fast rather than silently downgrading.
-pub fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
-    // Service-account bearer token for the out-of-cluster (Cloud Run) runtime
-    // authenticating to the control plane (RFC #90 Phase 5, the
-    // NOETL_INTERNAL_API_TOKEN shape the system pool uses).  Unset in-cluster
-    // (the worker reaches the server over the trusted pod network); set on
-    // Cloud Run so every /api/* call carries `Authorization: Bearer <token>`.
-    let bearer = std::env::var("NOETL_INTERNAL_API_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty());
-    build_http_client_with(timeout, from_env()?, bearer)
+/// `bearer` is the already-normalised internal API token ([`crate::secrets::internal_token`]).
+/// This function does not read `NOETL_INTERNAL_API_TOKEN` from the environment —
+/// startup removes that variable before any client is built. `None` is the
+/// in-cluster pool, which reaches the server over the trusted pod network and
+/// sends no `Authorization` header. `Some` is the out-of-cluster (Cloud Run)
+/// runtime (RFC #90 Phase 5): every `/api/*` call carries `Authorization: Bearer`.
+///
+/// TLS material still comes from the environment. With no TLS env set this is
+/// a plain client; otherwise it presents a client identity and/or trusts a
+/// private CA. Errors are fatal for a worker that must reach an mTLS server —
+/// the caller fails fast rather than silently downgrading.
+pub fn build_http_client(timeout: Duration, bearer: Option<&str>) -> Result<reqwest::Client> {
+    build_http_client_with(timeout, from_env()?, bearer.map(str::to_owned))
 }
 
 /// Pure builder over already-resolved params (testable without env).
@@ -199,5 +198,25 @@ mod tests {
             format!("{err:#}").contains("read cert"),
             "expected a cert-read error, got: {err:#}"
         );
+    }
+
+    /// A newline in the token used to panic the process: `HeaderValue::from_str`
+    /// failed and `ControlPlaneClient::new` unwrapped that error. The builder
+    /// itself must return the error, and the message must not echo the token.
+    #[test]
+    fn build_rejects_a_newline_token_without_panicking_or_echoing_it() {
+        let secret = "sekret-newline";
+        let err = build_http_client_with(
+            Duration::from_secs(1),
+            None,
+            Some(format!("{secret}\nmore")),
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("invalid NOETL_INTERNAL_API_TOKEN"),
+            "expected a header-value error, got: {msg}"
+        );
+        assert!(!msg.contains(secret), "the error echoed the token: {msg}");
     }
 }

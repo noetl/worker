@@ -2934,7 +2934,9 @@ pub fn record_local_drive(outcome: &str) {
             &["outcome"],
         )
         .expect("local drive counter");
-        let _ = WorkerMetrics::global().registry.register(Box::new(c.clone()));
+        let _ = WorkerMetrics::global()
+            .registry
+            .register(Box::new(c.clone()));
         c
     })
     .with_label_values(&[outcome])
@@ -2958,7 +2960,9 @@ pub fn observe_local_drive(phase: &str, seconds: f64) {
             &["phase"],
         )
         .expect("local drive histogram");
-        let _ = WorkerMetrics::global().registry.register(Box::new(h.clone()));
+        let _ = WorkerMetrics::global()
+            .registry
+            .register(Box::new(h.clone()));
         h
     })
     .with_label_values(&[phase])

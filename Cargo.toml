@@ -271,7 +271,8 @@ wasmtime = { version = "27", optional = true }
 # re-exports noetl-tools types (ExecutionContext), so it moves with this pin:
 # noetl-executor 0.17 is the first executor built on noetl-tools 6 (noetl/cli#128);
 # 0.14 still linked 4.x and failed to compile against a tools-6 ExecutionContext.
-# 0.17 depends on `noetl-tools ^6`, so 6.1.3 stays one crate in the graph.
+# 0.17 depends on `noetl-tools ^6`, so the exact pin below stays one crate
+# in the graph.
 #
 # 6.1.0 (tools#124): the pure rhai subset moves into `noetl-rhai-pure`. The
 # worker still runs `RhaiTool`, which registers that subset and then its host
@@ -286,7 +287,16 @@ wasmtime = { version = "27", optional = true }
 # classifies `rhai` as side-effecting. Only `noop` stays exempt, so the
 # side-effect barrier (when `NOETL_SIDE_EFFECT_BARRIER` is on) adopts a
 # durable result for a rhai step instead of re-running it.
-noetl-tools = "=6.1.3"
+# 6.3.0 (tools#139, noetl#84 F6): `shell`, `python`, and `agent` subprocesses
+# call `env_clear` + `noetl_tools::subprocess_env::filtered_process_env()`
+# before step `env:`. The default mode (`NOETL_SUBPROCESS_ENV_MODE` unset) is
+# `inherit-minus-deny`, and `NOETL_INTERNAL_API_TOKEN*` is on the hard-deny
+# list. There is no worker-side option to turn the filter on — it is active
+# by default, and this crate does not set `NOETL_SUBPROCESS_ENV_MODE`.
+# 6.4.0 (tools#140): Pub/Sub `publish` and lease-extend on the existing
+# `subscription` tool. No worker API change; the registry already dispatches
+# that tool, and the new operations are fields on its config.
+noetl-tools = "=6.4.0"
 
 # Shared execution core -- types and utilities shared with the noetl
 # CLI's local-mode runner.  Adoptions:

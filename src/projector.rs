@@ -62,10 +62,13 @@ pub fn enabled() -> bool {
 }
 
 /// Resolved projector configuration.
-#[derive(Debug, Clone)]
+///
+/// `Debug` is manual so `internal_token` renders as `Some("[REDACTED]")` and
+/// never as the raw bearer.
+#[derive(Clone)]
 pub struct ProjectorConfig {
     pub server_url: String,
-    pub internal_token: String,
+    pub internal_token: crate::secrets::internal_token::InternalApiToken,
     pub batch: u32,
     pub idle_sleep: Duration,
     pub error_backoff: Duration,
@@ -87,17 +90,22 @@ impl ProjectorConfig {
     /// enabled but missing a hard requirement, so a misconfigured system pool
     /// fails LOUD instead of silently not projecting — the same posture
     /// [`crate::materializer::MaterializerConfig::from_env`] takes.
-    pub fn from_env(worker: &WorkerConfig) -> Result<Option<Self>> {
+    ///
+    /// `internal_token` is the value startup scrubbed out of the environment.
+    /// `None` is rejected with the same [`crate::secrets::internal_token::require`]
+    /// decision the materializer uses, so the two loops cannot disagree about
+    /// an empty or whitespace-only token.
+    pub fn from_env(
+        worker: &WorkerConfig,
+        internal_token: Option<&crate::secrets::internal_token::InternalApiToken>,
+    ) -> Result<Option<Self>> {
         if !enabled() {
             return Ok(None);
         }
-        let internal_token = std::env::var("NOETL_INTERNAL_API_TOKEN")
-            .ok()
-            .filter(|t| !t.trim().is_empty())
-            .context(
-                "NOETL_PROJECTOR_ENABLED is set but NOETL_INTERNAL_API_TOKEN is empty — \
-                 the projector needs it to call /api/internal/projection/advance",
-            )?;
+        let internal_token = crate::secrets::internal_token::require(internal_token).context(
+            "NOETL_PROJECTOR_ENABLED is set but NOETL_INTERNAL_API_TOKEN is empty — \
+             the projector needs it to call /api/internal/projection/advance",
+        )?;
         let claim_addr = std::env::var("NOETL_EVENT_BUS_CLAIM_ADDR")
             .ok()
             .filter(|a| !a.trim().is_empty())
@@ -129,6 +137,21 @@ impl ProjectorConfig {
             group,
             poll_timeout: Duration::from_millis(env_u64("NOETL_PROJECTOR_TIMEOUT_MS", 1000)),
         }))
+    }
+}
+
+impl std::fmt::Debug for ProjectorConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProjectorConfig")
+            .field("server_url", &self.server_url)
+            .field("internal_token", &Some(&self.internal_token))
+            .field("batch", &self.batch)
+            .field("idle_sleep", &self.idle_sleep)
+            .field("error_backoff", &self.error_backoff)
+            .field("claim_addr", &self.claim_addr)
+            .field("group", &self.group)
+            .field("poll_timeout", &self.poll_timeout)
+            .finish()
     }
 }
 
@@ -690,5 +713,110 @@ mod tests {
             !advance_fully_succeeded(&json!("nonsense")),
             "a non-object is not success"
         );
+    }
+
+    #[test]
+    fn debug_redacts_the_token() {
+        let secret = "projector-secret-token";
+        let cfg = ProjectorConfig {
+            server_url: "http://server".into(),
+            internal_token: crate::secrets::internal_token::normalize(Some(secret))
+                .unwrap()
+                .unwrap(),
+            batch: 1,
+            idle_sleep: Duration::from_millis(1),
+            error_backoff: Duration::from_millis(1),
+            claim_addr: "127.0.0.1:9".into(),
+            group: DEFAULT_PROJECTOR_GROUP.into(),
+            poll_timeout: Duration::from_millis(1),
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(
+            rendered.contains("internal_token: Some(\"[REDACTED]\")"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(secret), "{rendered}");
+    }
+
+    /// Missing means `None` from startup normalisation — the same decision the
+    /// materializer uses. The environment is set to a different token and must
+    /// not be consulted.
+    #[test]
+    fn from_env_uses_the_passed_token_and_rejects_none_when_enabled() {
+        let _g = crate::secrets::internal_token::PROCESS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let secret = "projector-explicit-token";
+        let env_secret = "projector-env-token-must-not-win";
+        let token = crate::secrets::internal_token::normalize(Some(secret))
+            .unwrap()
+            .unwrap();
+        let worker = WorkerConfig::default();
+        let prev = EnvRestore::capture(&[
+            "NOETL_PROJECTOR_ENABLED",
+            "NOETL_EVENT_BUS_CLAIM_ADDR",
+            "NOETL_PROJECTOR_GROUP",
+            crate::secrets::internal_token::ENV_NAME,
+        ]);
+        unsafe {
+            std::env::set_var("NOETL_PROJECTOR_ENABLED", "true");
+            std::env::set_var("NOETL_EVENT_BUS_CLAIM_ADDR", "127.0.0.1:9");
+            std::env::remove_var("NOETL_PROJECTOR_GROUP");
+            std::env::set_var(crate::secrets::internal_token::ENV_NAME, env_secret);
+        }
+
+        let err = ProjectorConfig::from_env(&worker, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("NOETL_INTERNAL_API_TOKEN is empty"), "{err}");
+        assert!(!err.contains(env_secret), "{err}");
+
+        let built = ProjectorConfig::from_env(&worker, Some(&token))
+            .unwrap()
+            .expect("enabled projector");
+        assert_eq!(built.internal_token.as_str(), secret);
+        let rendered = format!("{built:?}");
+        assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!rendered.contains(env_secret), "{rendered}");
+
+        unsafe { std::env::remove_var("NOETL_PROJECTOR_ENABLED") };
+        assert!(
+            ProjectorConfig::from_env(&worker, None).unwrap().is_none(),
+            "disabled projector must not require a token"
+        );
+        assert!(
+            ProjectorConfig::from_env(&worker, Some(&token))
+                .unwrap()
+                .is_none(),
+            "disabled projector ignores a token it was given"
+        );
+        prev.restore();
+    }
+
+    struct EnvRestore {
+        saved: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvRestore {
+        fn capture(keys: &[&'static str]) -> Self {
+            Self {
+                saved: keys.iter().map(|k| (*k, std::env::var(k).ok())).collect(),
+            }
+        }
+
+        fn restore(&self) {
+            for (k, prev) in &self.saved {
+                match prev {
+                    Some(v) => unsafe { std::env::set_var(k, v) },
+                    None => unsafe { std::env::remove_var(k) },
+                }
+            }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            self.restore();
+        }
     }
 }

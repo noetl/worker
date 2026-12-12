@@ -296,12 +296,6 @@ impl Command {
     }
 }
 
-/// HTTP client for control plane API.
-/// Env var carrying the bearer for `/api/internal/*` — the same one
-/// `materializer.rs` and `client/tls.rs` use. Named once so a rename cannot
-/// silently re-mute the sink-state feed (noetl/ai-meta#199).
-pub const INTERNAL_TOKEN_ENV: &str = "NOETL_INTERNAL_API_TOKEN";
-
 /// Which half of the sink-state contract a post carries
 /// (noetl/ai-meta#199 Slice A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,6 +323,12 @@ impl SinkStateAction {
 pub struct ControlPlaneClient {
     client: reqwest::Client,
     server_url: String,
+    /// Bearer captured at construction. `None` sends no `Authorization` header
+    /// (in-cluster). Never read from the environment again, and this struct
+    /// does not implement `Debug` — the token type's own `Debug` redacts it
+    /// if a future derive is added. Do not derive `Debug` here: the sealing
+    /// secret sits beside the token.
+    internal_token: Option<crate::secrets::internal_token::InternalApiToken>,
     /// Long-lived X25519 [`StaticSecret`] generated once at startup
     /// (Secrets Wallet Phase 5c, noetl/ai-meta#61).  Wrapped in `Arc` so the
     /// inner key bytes are shared across [`with_server_url`] dispatch clones
@@ -383,10 +383,16 @@ impl ControlPlaneClient {
         Self {
             client: self.client.clone(),
             server_url: server_url.trim_end_matches('/').to_string(),
+            internal_token: self.internal_token.clone(),
             sealing_sk: Arc::clone(&self.sealing_sk),
             ehdb_eventlog_hook: Arc::clone(&self.ehdb_eventlog_hook),
             ehdb_object_hook: Arc::clone(&self.ehdb_object_hook),
         }
+    }
+
+    /// The bearer this client was constructed with, if any.
+    pub fn internal_token(&self) -> Option<&crate::secrets::internal_token::InternalApiToken> {
+        self.internal_token.as_ref()
     }
 
     /// Borrow the server URL this client is currently configured
@@ -396,7 +402,12 @@ impl ControlPlaneClient {
         &self.server_url
     }
 
-    /// Create a new control plane client.
+    /// Create a control plane client with no internal-API bearer.
+    ///
+    /// Does not consult `NOETL_INTERNAL_API_TOKEN`. Production startup passes
+    /// the scrubbed token via [`Self::with_internal_token`]. Tests and any
+    /// path that has no token use this constructor, which sends no
+    /// `Authorization` header.
     ///
     /// Plain HTTP by default.  When `NOETL_TLS_CLIENT_CERT` +
     /// `NOETL_TLS_CLIENT_KEY` (and optionally `NOETL_TLS_CA`) are set the
@@ -405,8 +416,24 @@ impl ControlPlaneClient {
     /// misconfiguration is fatal — a worker that must reach an mTLS server
     /// fails fast rather than silently downgrading to a plain client.
     pub fn new(server_url: &str) -> Self {
-        let client = crate::client::tls::build_http_client(Duration::from_secs(30))
-            .unwrap_or_else(|e| panic!("control-plane HTTP client init failed: {e:#}"));
+        Self::with_internal_token(server_url, None)
+    }
+
+    /// [`Self::new`] with an explicit internal-API bearer.
+    ///
+    /// The token is the value [`crate::secrets::internal_token::load_and_scrub`]
+    /// returned. It is stored on the client and also installed as the default
+    /// `Authorization` header so every `/api/*` call carries it. `None` installs
+    /// neither.
+    pub fn with_internal_token(
+        server_url: &str,
+        internal_token: Option<crate::secrets::internal_token::InternalApiToken>,
+    ) -> Self {
+        let client = crate::client::tls::build_http_client(
+            Duration::from_secs(30),
+            internal_token.as_deref(),
+        )
+        .unwrap_or_else(|e| panic!("control-plane HTTP client init failed: {e:#}"));
         let sealing_sk = StaticSecret::random_from_rng(rand_core::OsRng);
 
         // Resolve the EHDB event-log live-append hook once from the process env.
@@ -448,6 +475,7 @@ impl ControlPlaneClient {
         Self {
             client,
             server_url: server_url.trim_end_matches('/').to_string(),
+            internal_token,
             sealing_sk: Arc::new(sealing_sk),
             ehdb_eventlog_hook,
             ehdb_object_hook,
@@ -868,16 +896,15 @@ impl ControlPlaneClient {
         // apart from the counter and the warning below, and the gate simply
         // never saw an execution.
         //
-        // Same convention as the materializer's `/api/internal/events/project`
-        // (`materializer.rs`) and `client/tls.rs`: `NOETL_INTERNAL_API_TOKEN` as
-        // a bearer. Absent in-cluster on some deployments, where the server
+        // The bearer is the token this client was constructed with — the same
+        // value the materializer and the projector received, and the same one
+        // `build_http_client` installed as the default `Authorization` header.
+        // It is not re-read from the environment: startup already removed
+        // `NOETL_INTERNAL_API_TOKEN`. Absent in-cluster, where the server
         // trusts the pod network — hence `Option`, and no auth header rather
         // than an empty one, which would be rejected differently.
         let mut req = self.client.post(&url).json(&body);
-        if let Some(token) = std::env::var(INTERNAL_TOKEN_ENV)
-            .ok()
-            .filter(|t| !t.is_empty())
-        {
+        if let Some(token) = self.internal_token.as_deref() {
             req = req.bearer_auth(token);
         }
         match req.send().await {
@@ -1892,18 +1919,107 @@ mod tests_sink_state {
     /// than silently re-muting the feed.
     #[test]
     fn sink_state_uses_the_same_internal_token_var_as_the_other_internal_calls() {
-        // The name is load-bearing; assert it literally.
-        assert_eq!(super::INTERNAL_TOKEN_ENV, "NOETL_INTERNAL_API_TOKEN");
+        // The name is load-bearing; assert it literally. Startup, file
+        // hydration, and this client share one constant.
+        assert_eq!(
+            crate::secrets::internal_token::ENV_NAME,
+            "NOETL_INTERNAL_API_TOKEN"
+        );
+        assert_eq!(
+            crate::secrets::file_env::HYDRATED,
+            [crate::secrets::internal_token::ENV_NAME]
+        );
     }
 
-    /// An empty token must be treated as absent, not sent as an empty bearer —
-    /// the two are rejected differently and the second is harder to diagnose.
+    /// An empty or whitespace-only token is absent. The decision is
+    /// [`crate::secrets::internal_token::normalize`], the same one startup uses,
+    /// so this path cannot grow a second trim rule.
     #[test]
     fn an_empty_token_is_treated_as_absent() {
-        let resolved = |v: Option<&str>| v.map(str::to_string).filter(|t| !t.is_empty());
-        assert_eq!(resolved(None), None);
-        assert_eq!(resolved(Some("")), None);
-        assert_eq!(resolved(Some("tok")), Some("tok".to_string()));
+        use crate::secrets::internal_token::normalize;
+        assert!(normalize(None).unwrap().is_none());
+        assert!(normalize(Some("")).unwrap().is_none());
+        assert!(normalize(Some(" \n\t")).unwrap().is_none());
+        assert_eq!(normalize(Some(" tok \n")).unwrap().unwrap().as_str(), "tok");
+    }
+
+    /// The client must send the token it was given and must not read
+    /// `NOETL_INTERNAL_API_TOKEN`, which startup has already removed. The env
+    /// value is set for the duration of the calls so a regression that reads
+    /// it shows up as the wrong bearer.
+    #[test]
+    fn sink_state_uses_the_explicit_token_and_ignores_the_environment() {
+        let _g = crate::secrets::internal_token::PROCESS_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let env_secret = "env-sink-token-must-not-be-sent";
+        let explicit = "explicit-sink-token";
+        let prev = std::env::var(crate::secrets::internal_token::ENV_NAME).ok();
+        unsafe { std::env::set_var(crate::secrets::internal_token::ENV_NAME, env_secret) };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let record = seen.clone();
+            let app = axum::Router::new().route(
+                "/api/internal/sink-state/mark",
+                axum::routing::post(move |headers: axum::http::HeaderMap| {
+                    let record = record.clone();
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        *record.lock().unwrap() = Some(auth);
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let url = format!("http://{addr}");
+
+            let bare = super::ControlPlaneClient::new(&url);
+            bare.post_sink_state(SinkStateAction::Mark, 7).await;
+            let header = seen
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("sink-state request did not reach the stub");
+            assert!(
+                header.is_none(),
+                "new() must not attach the environment token, got {header:?}"
+            );
+
+            *seen.lock().unwrap() = None;
+            let token = crate::secrets::internal_token::normalize(Some(explicit))
+                .unwrap()
+                .unwrap();
+            let authed = super::ControlPlaneClient::with_internal_token(&url, Some(token));
+            let debug = format!("{:?}", authed.internal_token());
+            assert!(debug.contains("[REDACTED]"), "{debug}");
+            assert!(!debug.contains(explicit), "{debug}");
+            authed.post_sink_state(SinkStateAction::Mark, 7).await;
+            let header = seen
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("authed sink-state request did not reach the stub");
+            assert_eq!(header.as_deref(), Some("Bearer explicit-sink-token"));
+            assert!(
+                !header.as_deref().unwrap_or("").contains(env_secret),
+                "{header:?}"
+            );
+        });
+
+        match prev {
+            Some(v) => unsafe { std::env::set_var(crate::secrets::internal_token::ENV_NAME, v) },
+            None => unsafe { std::env::remove_var(crate::secrets::internal_token::ENV_NAME) },
+        }
     }
 
     /// noetl/ai-meta#199 Slice A — the URL segment and the metric label come
