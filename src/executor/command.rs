@@ -101,13 +101,18 @@ pub(crate) const MAX_PREDISPATCH_ATTEMPTS: u32 = 3;
 /// A name that is missing or empty is left out of the map. One warning
 /// lists those names and no values, so a rollout that allow-lists a
 /// Secret before mounting it is visible without logging a credential.
+///
+/// An entry that is not an ASCII env-var name (`^[A-Za-z_][A-Za-z0-9_]*$`)
+/// is skipped before any lookup. Its text is not retained and is not
+/// logged: a warning carries only how many such entries there were, so a
+/// secret pasted into the allow-list cannot land in the startup log.
 pub(crate) fn load_keychain_env_allowlist(
     internal_token: Option<&InternalApiToken>,
 ) -> HashMap<String, String> {
     let Ok(raw) = std::env::var(KEYCHAIN_ENV_ALLOWLIST_VAR) else {
         return HashMap::new();
     };
-    let (out, missing) = resolve_keychain_env_allowlist(&raw, internal_token, |name| {
+    let resolved = resolve_keychain_env_allowlist(&raw, internal_token, |name| {
         // The resolver does not ask for this name. Refusing here too
         // means a later edit cannot read the scrubbed token back out
         // of the process environment.
@@ -116,29 +121,46 @@ pub(crate) fn load_keychain_env_allowlist(
         }
         std::env::var(name).ok()
     });
-    warn_unresolved_keychain_names(&missing);
-    out
+    warn_invalid_keychain_entries(resolved.invalid);
+    warn_unresolved_keychain_names(&resolved.missing);
+    resolved.values
+}
+
+/// Names and the count of entries that were not env-var names.
+///
+/// `missing` holds valid identifiers that resolved to missing or empty,
+/// in first-seen order, without duplicates. Those strings are safe to
+/// log. `invalid` is only a count: the rejected text is dropped, because
+/// it may be a secret that was pasted into the allow-list.
+pub(crate) struct KeychainEnvAllowlist {
+    pub(crate) values: HashMap<String, String>,
+    pub(crate) missing: Vec<String>,
+    pub(crate) invalid: usize,
 }
 
 /// Resolve `allowlist` (the raw [`KEYCHAIN_ENV_ALLOWLIST_VAR`] value).
 ///
-/// `lookup` is consulted for every name except the exact string
+/// `lookup` is consulted for every valid name except the exact string
 /// `NOETL_INTERNAL_API_TOKEN`, which comes only from `internal_token`
-/// ([`InternalApiToken::as_str`], already trimmed). The second value is
-/// the allow-listed names that resolved to missing or empty, in
-/// first-seen order, without duplicates.
+/// ([`InternalApiToken::as_str`], already trimmed). An entry that fails
+/// [`is_env_var_name`] is not looked up and is not returned as text.
 pub(crate) fn resolve_keychain_env_allowlist(
     allowlist: &str,
     internal_token: Option<&InternalApiToken>,
     mut lookup: impl FnMut(&str) -> Option<String>,
-) -> (HashMap<String, String>, Vec<String>) {
-    let mut out = HashMap::new();
+) -> KeychainEnvAllowlist {
+    let mut values = HashMap::new();
     let mut missing = Vec::new();
+    let mut invalid = 0usize;
     for name in allowlist
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if !is_env_var_name(name) {
+            invalid += 1;
+            continue;
+        }
         let value = if name == crate::secrets::internal_token::ENV_NAME {
             internal_token
                 .map(InternalApiToken::as_str)
@@ -149,7 +171,7 @@ pub(crate) fn resolve_keychain_env_allowlist(
         };
         match value {
             Some(value) => {
-                out.insert(name.to_string(), value);
+                values.insert(name.to_string(), value);
             }
             None => {
                 if !missing.iter().any(|seen| seen == name) {
@@ -158,7 +180,22 @@ pub(crate) fn resolve_keychain_env_allowlist(
             }
         }
     }
-    (out, missing)
+    KeychainEnvAllowlist {
+        values,
+        missing,
+        invalid,
+    }
+}
+
+/// ASCII POSIX env-var name: first byte a letter or `_`, the rest
+/// letters, digits, or `_`.
+fn is_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    match bytes.next() {
+        Some(b) if b.is_ascii_alphabetic() || b == b'_' => {}
+        _ => return false,
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// Names only. Values are credentials and must not appear in the log.
@@ -170,6 +207,17 @@ fn warn_unresolved_keychain_names(missing: &[String]) {
         names = ?missing,
         count = missing.len(),
         "NOETL_KEYCHAIN_ENV_VARS names are unset or empty and were not loaded into the keychain"
+    );
+}
+
+/// Count only. The rejected text may itself be a secret.
+fn warn_invalid_keychain_entries(invalid: usize) {
+    if invalid == 0 {
+        return;
+    }
+    tracing::warn!(
+        count = invalid,
+        "NOETL_KEYCHAIN_ENV_VARS entries are not env-var names and were ignored"
     );
 }
 
@@ -5906,13 +5954,17 @@ mod tests {
     fn keychain_allowlist_uses_trimmed_memory_token_when_env_is_absent() {
         let token = token_from("  scrubbed-token-dddd  ");
         let mut asked_for_token = false;
-        let (loaded, missing) =
-            resolve_keychain_env_allowlist("NOETL_INTERNAL_API_TOKEN", Some(&token), |name| {
-                if name == crate::secrets::internal_token::ENV_NAME {
-                    asked_for_token = true;
-                }
-                None
-            });
+        let KeychainEnvAllowlist {
+            values: loaded,
+            missing,
+            invalid,
+        } = resolve_keychain_env_allowlist("NOETL_INTERNAL_API_TOKEN", Some(&token), |name| {
+            if name == crate::secrets::internal_token::ENV_NAME {
+                asked_for_token = true;
+            }
+            None
+        });
+        assert_eq!(invalid, 0);
         assert!(!asked_for_token, "the token name must not be read from env");
         assert!(
             missing.is_empty(),
@@ -5927,10 +5979,14 @@ mod tests {
     #[test]
     fn keychain_allowlist_omits_token_when_the_name_is_not_listed() {
         let token = token_from("memory-token-cccc");
-        let (loaded, missing) =
-            resolve_keychain_env_allowlist("TEST_NOETL_KC_OTHER", Some(&token), |_| {
-                Some("other-value".to_string())
-            });
+        let KeychainEnvAllowlist {
+            values: loaded,
+            missing,
+            invalid,
+        } = resolve_keychain_env_allowlist("TEST_NOETL_KC_OTHER", Some(&token), |_| {
+            Some("other-value".to_string())
+        });
+        assert_eq!(invalid, 0);
         assert!(missing.is_empty());
         assert!(!loaded.contains_key("NOETL_INTERNAL_API_TOKEN"));
         assert!(
@@ -5946,13 +6002,17 @@ mod tests {
     #[test]
     fn keychain_allowlist_does_not_fall_back_to_env_when_token_is_none() {
         let mut asked_for_token = false;
-        let (loaded, missing) =
-            resolve_keychain_env_allowlist("NOETL_INTERNAL_API_TOKEN", None, |name| {
-                if name == crate::secrets::internal_token::ENV_NAME {
-                    asked_for_token = true;
-                }
-                Some("from-env-must-not-win".to_string())
-            });
+        let KeychainEnvAllowlist {
+            values: loaded,
+            missing,
+            invalid,
+        } = resolve_keychain_env_allowlist("NOETL_INTERNAL_API_TOKEN", None, |name| {
+            if name == crate::secrets::internal_token::ENV_NAME {
+                asked_for_token = true;
+            }
+            Some("from-env-must-not-win".to_string())
+        });
+        assert_eq!(invalid, 0);
         assert!(!asked_for_token);
         assert!(
             loaded.is_empty(),
@@ -5965,7 +6025,11 @@ mod tests {
     fn keychain_allowlist_loads_other_vars_and_not_file_or_case_variants() {
         let token = token_from("memory-token-bbbb");
         let mut looked_up = Vec::new();
-        let (loaded, missing) = resolve_keychain_env_allowlist(
+        let KeychainEnvAllowlist {
+            values: loaded,
+            missing,
+            invalid,
+        } = resolve_keychain_env_allowlist(
             "TEST_NOETL_KC_OTHER, NOETL_INTERNAL_API_TOKEN, NOETL_INTERNAL_API_TOKEN_FILE, noetl_internal_api_token",
             Some(&token),
             |name| {
@@ -5976,6 +6040,7 @@ mod tests {
                 }
             },
         );
+        assert_eq!(invalid, 0);
         assert_eq!(
             looked_up,
             vec![
@@ -6064,6 +6129,162 @@ mod tests {
                     !log.contains("env-token-must-not-appear"),
                     "warn must not include the env token, got {log}"
                 );
+            },
+        );
+    }
+
+    /// A pasted secret, `KEY=VALUE`, a leading digit, or a JWT is not an
+    /// env-var name. It is not looked up, and the text is not kept.
+    #[test]
+    fn keychain_allowlist_skips_invalid_entries_without_lookup() {
+        const BAD: &[&str] = &[
+            "sk-live-secret-token",
+            "FOO=bar",
+            "123_BAD",
+            "eyJhbGci.payload.sig",
+        ];
+        let token = token_from("  memory-token-gggg  ");
+        let mut looked_up = Vec::new();
+        let KeychainEnvAllowlist {
+            values,
+            missing,
+            invalid,
+        } = resolve_keychain_env_allowlist(
+            "TEST_NOETL_KC_OK,sk-live-secret-token,FOO=bar,123_BAD,eyJhbGci.payload.sig,NOETL_INTERNAL_API_TOKEN,TEST_NOETL_KC_MISSING",
+            Some(&token),
+            |name| {
+                looked_up.push(name.to_string());
+                match name {
+                    "TEST_NOETL_KC_OK" => Some("from-process-env".to_string()),
+                    _ => None,
+                }
+            },
+        );
+        assert_eq!(invalid, BAD.len());
+        assert_eq!(
+            looked_up,
+            vec![
+                "TEST_NOETL_KC_OK".to_string(),
+                "TEST_NOETL_KC_MISSING".to_string(),
+            ],
+            "invalid entries must not be looked up"
+        );
+        assert_eq!(
+            values.get("TEST_NOETL_KC_OK").map(String::as_str),
+            Some("from-process-env")
+        );
+        assert_eq!(
+            values.get("NOETL_INTERNAL_API_TOKEN").map(String::as_str),
+            Some("memory-token-gggg")
+        );
+        assert!(!looked_up
+            .iter()
+            .any(|name| name == "NOETL_INTERNAL_API_TOKEN"));
+        assert_eq!(missing, vec!["TEST_NOETL_KC_MISSING".to_string()]);
+        for bad in BAD {
+            assert!(!values.contains_key(*bad));
+            assert!(!missing.iter().any(|name| name == bad));
+        }
+
+        let duplicated = resolve_keychain_env_allowlist(
+            "sk-live-secret-token,sk-live-secret-token",
+            None,
+            |_| panic!("a repeated invalid entry must not be looked up"),
+        );
+        assert_eq!(duplicated.invalid, 2);
+        assert!(duplicated.values.is_empty());
+        assert!(duplicated.missing.is_empty());
+    }
+
+    /// The startup warning counts entries that are not env-var names and
+    /// does not print them. Valid names beside them still resolve.
+    #[test]
+    fn keychain_allowlist_warns_invalid_count_without_their_text() {
+        const BAD: &[&str] = &[
+            "sk-live-secret-token",
+            "FOO=bar",
+            "123_BAD",
+            "eyJhbGci.payload.sig",
+        ];
+        with_process_env(
+            &[
+                KEYCHAIN_ENV_ALLOWLIST_VAR,
+                "NOETL_INTERNAL_API_TOKEN",
+                "TEST_NOETL_KC_OK",
+                "TEST_NOETL_KC_MISSING",
+                "sk-live-secret-token",
+                "123_BAD",
+                "eyJhbGci.payload.sig",
+            ],
+            || {
+                // SAFETY: with_process_env holds both locks and restores
+                // before releasing them. `FOO=bar` is not a legal env key
+                // (`set_var` rejects `=`), so that entry is only present
+                // inside the allow-list string.
+                unsafe {
+                    std::env::set_var(
+                        KEYCHAIN_ENV_ALLOWLIST_VAR,
+                        "TEST_NOETL_KC_OK,sk-live-secret-token,FOO=bar,123_BAD,eyJhbGci.payload.sig,NOETL_INTERNAL_API_TOKEN,TEST_NOETL_KC_MISSING",
+                    );
+                    std::env::set_var("TEST_NOETL_KC_OK", "from-process-env");
+                    std::env::remove_var("TEST_NOETL_KC_MISSING");
+                    std::env::set_var("NOETL_INTERNAL_API_TOKEN", "env-token-must-not-appear");
+                    std::env::set_var("sk-live-secret-token", "sentinel-must-not-load");
+                    std::env::set_var("123_BAD", "sentinel-must-not-load");
+                    std::env::set_var("eyJhbGci.payload.sig", "sentinel-must-not-load");
+                }
+                let token = token_from("  memory-token-hhhh  ");
+                let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+                let subscriber = NamesOnly {
+                    lines: std::sync::Arc::clone(&lines),
+                };
+                let loaded = tracing::subscriber::with_default(subscriber, || {
+                    load_keychain_env_allowlist(Some(&token))
+                });
+
+                assert_eq!(
+                    loaded.get("TEST_NOETL_KC_OK").map(String::as_str),
+                    Some("from-process-env")
+                );
+                assert_eq!(
+                    loaded.get("NOETL_INTERNAL_API_TOKEN").map(String::as_str),
+                    Some("memory-token-hhhh")
+                );
+                assert!(!loaded.contains_key("TEST_NOETL_KC_MISSING"));
+                assert!(!loaded
+                    .values()
+                    .any(|value| value == "sentinel-must-not-load"));
+                assert!(!loaded
+                    .values()
+                    .any(|value| value == "env-token-must-not-appear"));
+                for bad in BAD {
+                    assert!(!loaded.contains_key(*bad));
+                }
+
+                let lines = lines.lock().unwrap();
+                let log = lines.join("\n");
+                let invalid_line = lines
+                    .iter()
+                    .find(|line| line.contains("not env-var names"))
+                    .expect("invalid-entry warning missing");
+                assert!(
+                    invalid_line.contains("count=4"),
+                    "invalid warning must carry the count only, got {invalid_line}"
+                );
+                assert!(
+                    log.contains("TEST_NOETL_KC_MISSING"),
+                    "a valid missing name is still logged, got {log}"
+                );
+                for bad in BAD {
+                    assert!(
+                        !log.contains(bad),
+                        "invalid allow-list text must not be logged, got {log}"
+                    );
+                }
+                assert!(!log.contains("sentinel-must-not-load"), "{log}");
+                assert!(!log.contains("env-token-must-not-appear"), "{log}");
+                assert!(!log.contains("memory-token-hhhh"), "{log}");
+                assert!(!log.contains("from-process-env"), "{log}");
             },
         );
     }
