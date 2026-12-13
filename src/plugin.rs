@@ -28,6 +28,7 @@
 //! target.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -404,6 +405,22 @@ pub struct PluginOutcome {
     pub emitted: Vec<i32>,
 }
 
+/// A catalog fetch failed. Split so a retry policy can tell a transport blip
+/// or a 429/5xx from a permanent 4xx or a malformed success (noetl/worker#420).
+/// A catalog 404 is [`PluginError::NotLoaded`], not a source error.
+#[derive(Debug, thiserror::Error)]
+pub enum PluginSourceError {
+    /// Connect, reset, or a body read that never produced a final status.
+    #[error("{0}")]
+    Transport(String),
+    /// The catalog answered with an HTTP status other than 404.
+    #[error("HTTP {status}: {detail}")]
+    Status { status: u16, detail: String },
+    /// A 2xx response the host cannot use, such as a missing ETag digest.
+    #[error("{0}")]
+    Protocol(String),
+}
+
 /// Errors loading or invoking a plug-in.
 #[derive(Debug, thiserror::Error)]
 pub enum PluginError {
@@ -434,7 +451,11 @@ pub enum PluginError {
     #[error("{path}: linear memory would exceed {limit_bytes} bytes (NOETL_WASM_MAX_MEMORY_MB); the module was stopped")]
     MemoryLimit { path: String, limit_bytes: usize },
     #[error("plug-in source error: {0}")]
-    Source(String),
+    Source(PluginSourceError),
+    /// Host setup failed before the guest ran. `Store::set_fuel` reports this
+    /// when the engine was not built with fuel metering; it is not a guest trap.
+    #[error("wasm host setup failed: {0}")]
+    Host(String),
 }
 
 /// The wasmtime host that loads, caches, hot-reloads, and invokes system
@@ -445,6 +466,9 @@ pub struct WasmPluginHost {
     linker: Linker<HostState>,
     cache: HashMap<PluginKey, Module>,
     compiles: u64,
+    /// Times [`Self::invoke_bytes_with_entry`] was entered. A catalog fetch
+    /// that fails first does not increment this: the guest was not started.
+    invocations: AtomicU64,
     limits: PluginLimits,
 }
 
@@ -512,6 +536,7 @@ impl WasmPluginHost {
             linker,
             cache: HashMap::new(),
             compiles: 0,
+            invocations: AtomicU64::new(0),
             limits,
         })
     }
@@ -528,7 +553,11 @@ impl WasmPluginHost {
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| s as &mut dyn wasmtime::ResourceLimiter);
         if let Some(fuel) = self.limits.fuel {
-            store.set_fuel(fuel).map_err(PluginError::Invoke)?;
+            // A `set_fuel` failure means the engine was not built to meter
+            // fuel. That is host setup, not a trap in the guest.
+            store
+                .set_fuel(fuel)
+                .map_err(|e| PluginError::Host(format!("set_fuel failed: {e}")))?;
         }
         if let Some(timeout) = self.limits.timeout {
             store.set_epoch_deadline(PluginLimits::deadline_ticks(timeout));
@@ -598,6 +627,12 @@ impl WasmPluginHost {
     /// compiled module.
     pub fn compiles(&self) -> u64 {
         self.compiles
+    }
+
+    /// Times the byte-ABI invoke was entered, including a missing export.
+    /// Catalog errors that return before the guest is started are not counted.
+    pub fn guest_invocations(&self) -> u64 {
+        self.invocations.load(Ordering::Relaxed)
     }
 
     /// `true` if `key` is loaded.
@@ -765,6 +800,7 @@ impl WasmPluginHost {
         caps: Box<dyn HostCapabilities>,
         entry: &str,
     ) -> Result<Vec<u8>, PluginError> {
+        self.invocations.fetch_add(1, Ordering::Relaxed);
         let module = self
             .cache
             .get(key)
@@ -971,7 +1007,7 @@ impl PluginSource for HttpPluginSource {
             key.digest,
         );
         let resp = self.client.get(&url).send().await.map_err(|e| {
-            PluginError::Source(format!(
+            source_transport(format!(
                 "GET {}@{}: {}",
                 key.path,
                 key.version,
@@ -981,7 +1017,7 @@ impl PluginSource for HttpPluginSource {
         let status = resp.status();
         if status.is_success() {
             let bytes = resp.bytes().await.map_err(|e| {
-                PluginError::Source(format!(
+                source_transport(format!(
                     "read body for {}: {}",
                     key.path,
                     crate::scrub::error_for_log(&e)
@@ -994,15 +1030,18 @@ impl PluginSource for HttpPluginSource {
                 key.path, key.version
             )))
         } else if status == reqwest::StatusCode::CONFLICT {
-            Err(PluginError::Source(format!(
-                "digest mismatch for {}@{} (cache key stale)",
-                key.path, key.version
-            )))
+            Err(source_status(
+                status,
+                format!(
+                    "digest mismatch for {}@{} (cache key stale)",
+                    key.path, key.version
+                ),
+            ))
         } else {
-            Err(PluginError::Source(format!(
-                "unexpected {status} fetching {}@{}",
-                key.path, key.version
-            )))
+            Err(source_status(
+                status,
+                format!("unexpected {status} fetching {}@{}", key.path, key.version),
+            ))
         }
     }
 
@@ -1016,7 +1055,7 @@ impl PluginSource for HttpPluginSource {
             version,
         );
         let resp = self.client.get(&url).send().await.map_err(|e| {
-            PluginError::Source(format!(
+            source_transport(format!(
                 "GET {path}@{version}: {}",
                 crate::scrub::error_for_log(&e)
             ))
@@ -1028,21 +1067,22 @@ impl PluginSource for HttpPluginSource {
             )));
         }
         if !status.is_success() {
-            return Err(PluginError::Source(format!(
-                "unexpected {status} resolving {path}@{version}"
-            )));
+            return Err(source_status(
+                status,
+                format!("unexpected {status} resolving {path}@{version}"),
+            ));
         }
         let digest = resp
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim_matches('"').to_string())
-            .ok_or_else(|| PluginError::Source(format!("no ETag digest for {path}@{version}")))?;
+            .ok_or_else(|| source_protocol(format!("no ETag digest for {path}@{version}")))?;
         let bytes = resp
             .bytes()
             .await
             .map_err(|e| {
-                PluginError::Source(format!(
+                source_transport(format!(
                     "read body for {path}: {}",
                     crate::scrub::error_for_log(&e)
                 ))
@@ -1050,6 +1090,21 @@ impl PluginSource for HttpPluginSource {
             .to_vec();
         Ok((digest, bytes))
     }
+}
+
+fn source_transport(detail: String) -> PluginError {
+    PluginError::Source(PluginSourceError::Transport(detail))
+}
+
+fn source_status(status: reqwest::StatusCode, detail: String) -> PluginError {
+    PluginError::Source(PluginSourceError::Status {
+        status: status.as_u16(),
+        detail,
+    })
+}
+
+fn source_protocol(detail: String) -> PluginError {
+    PluginError::Source(PluginSourceError::Protocol(detail))
 }
 
 // ---------------------------------------------------------------------------
@@ -1223,6 +1278,12 @@ impl WasmDispatcher {
             .cache
             .keys()
             .any(|k| k.path == path && k.version == version)
+    }
+
+    /// Times the byte-ABI guest invoke was entered on this dispatcher.
+    /// See [`WasmPluginHost::guest_invocations`].
+    pub fn guest_invocations(&self) -> u64 {
+        self.host.guest_invocations()
     }
 
     /// Ensure the plug-in for `key` is loaded (fetching from the catalog source
@@ -2328,6 +2389,12 @@ mod tests {
         let src = HttpPluginSource::new(base);
         // Right path+version, wrong digest → 409 → Source error (stale cache key).
         let key = PluginKey::new("system/echo", 1, "wrong-digest");
-        assert!(matches!(src.fetch(&key).await, Err(PluginError::Source(_))));
+        assert!(matches!(
+            src.fetch(&key).await,
+            Err(PluginError::Source(PluginSourceError::Status {
+                status: 409,
+                ..
+            }))
+        ));
     }
 }
