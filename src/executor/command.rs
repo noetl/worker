@@ -992,8 +992,11 @@ impl CommandExecutor {
         // Execute the tool — route `tool_kind: "wasm"` to the plug-in host
         // (noetl/ai-meta#105), everything else to the tool registry. The wasm
         // branch only exists with the `wasm-plugin` feature, so the default
-        // build dispatches exactly as before. When the Phase E barrier adopted a
-        // durable result above, the tool is NOT dispatched and that result is
+        // build dispatches exactly as before. Wasm still does not enter the
+        // registry (the host is not a `Tool`), but `dispatch_wasm_with_retry`
+        // applies the same `execute_with_retry` policy the registry uses for
+        // every other kind (noetl/worker#420). When the Phase E barrier adopted
+        // a durable result above, the tool is NOT dispatched and that result is
         // used directly.
         // Playbook-bound agent tools (build plan item 8): the worker hosts the
         // loop and runs each such tool as a child execution on the pools. Off
@@ -1013,7 +1016,7 @@ impl CommandExecutor {
                 #[cfg(feature = "wasm-plugin")]
                 {
                     if tool_config.kind == "wasm" {
-                        self.dispatch_wasm(&tool_config, command, &dispatch_client)
+                        self.dispatch_wasm_with_retry(&tool_config, command, &dispatch_client)
                             .await
                     } else {
                         self.tool_registry
@@ -2802,6 +2805,33 @@ async fn build_call_done_result(
 
 #[cfg(feature = "wasm-plugin")]
 impl CommandExecutor {
+    /// Run [`Self::dispatch_wasm`] under the step's `retry:` block.
+    ///
+    /// Other kinds retry inside [`ToolRegistry::execute`]. `kind: wasm` never
+    /// enters that registry, so without this wrapper a parsed `retry:` was
+    /// accepted and ignored (noetl/worker#420). The loop, backoff, budget and
+    /// `retry_on` filter are `noetl_tools::retry::execute_with_retry` — the
+    /// same function the registry calls. No `retry:` block still runs once.
+    async fn dispatch_wasm_with_retry(
+        &self,
+        tool_config: &ToolConfig,
+        command: &Command,
+        client: &ControlPlaneClient,
+    ) -> Result<noetl_tools::result::ToolResult, noetl_tools::error::ToolError> {
+        match &tool_config.retry {
+            None => self.dispatch_wasm(tool_config, command, client).await,
+            Some(policy) => {
+                noetl_tools::retry::execute_with_retry(
+                    "wasm",
+                    policy,
+                    noetl_tools::retry::retry_budget_from_env(),
+                    || self.dispatch_wasm(tool_config, command, client),
+                )
+                .await
+            }
+        }
+    }
+
     /// Dispatch a `tool_kind: "wasm"` command to the plug-in host: resolve the
     /// plug-in by `(path, version)`, run it over the data-plane, flush its
     /// capability intents, and bridge the output to a `ToolResult` so the rest
@@ -2870,11 +2900,7 @@ impl CommandExecutor {
                 &entry,
             )
             .await
-            .map_err(|e| {
-                noetl_tools::error::ToolError::ExecutionFailed(format!(
-                    "wasm dispatch {path}@{version} ({entry}): {e}"
-                ))
-            })?
+            .map_err(|e| wasm_plugin_error_to_tool_error(&path, version, &entry, e))?
         };
         Ok(plugin_outcome_to_tool_result(output, &report))
     }
@@ -3604,6 +3630,54 @@ fn plugin_outcome_to_tool_result(
         noetl_tools::result::ToolResult::success(data)
     } else {
         noetl_tools::result::ToolResult::error(report.errors.join("; ")).with_data(data)
+    }
+}
+
+/// Map a plug-in failure onto the [`noetl_tools::error::ToolError`] classes
+/// [`noetl_tools::retry::execute_with_retry`] already classifies, so a `kind:
+/// wasm` step uses the same retryable-vs-terminal split as every other kind.
+///
+/// Retryable — a later attempt can succeed, and `retry_on` keeps its meaning:
+/// - [`crate::plugin::PluginError::Source`] → `Io` (catalog transport;
+///   `connection` / `connection_error` match `io`)
+/// - [`crate::plugin::PluginError::Timeout`] → `Timeout` (`retry_on: timeout`).
+///   The variant counts whole seconds, so the millisecond guardrail is rounded
+///   up to at least 1s; the host log still has the precise limit.
+/// - [`crate::plugin::PluginError::Invoke`] → `ExecutionFailed` (a trap is the
+///   wasm analogue of a generic execution failure, which the engine retries)
+///
+/// Not retryable — the same module and the same limits fail the same way:
+/// - compile, instantiate, missing export, not loaded → `Configuration`
+/// - guest memory fault, fuel exhaustion, memory-limit trip → `Script`
+///   (the engine's non-retryable evaluation class, same as a script error)
+///
+/// A flush report with errors is not an `Err` at all: `apply_intents` is
+/// best-effort after the module has already run, so
+/// [`plugin_outcome_to_tool_result`] returns `Ok(ToolResult::error)`. The
+/// retry engine does not re-run an `Ok` result that has no HTTP status code,
+/// which avoids repeating capability side effects that may already have landed.
+#[cfg(feature = "wasm-plugin")]
+fn wasm_plugin_error_to_tool_error(
+    path: &str,
+    version: u32,
+    entry: &str,
+    err: crate::plugin::PluginError,
+) -> noetl_tools::error::ToolError {
+    use crate::plugin::PluginError;
+    use noetl_tools::error::ToolError;
+
+    let detail = format!("wasm dispatch {path}@{version} ({entry}): {err}");
+    match err {
+        PluginError::Source(_) => ToolError::Io(detail),
+        PluginError::Timeout { ms, .. } => ToolError::Timeout(ms.div_ceil(1000).max(1)),
+        PluginError::Invoke(_) => ToolError::ExecutionFailed(detail),
+        PluginError::Compile { .. }
+        | PluginError::Instantiate { .. }
+        | PluginError::NotLoaded(_)
+        | PluginError::MissingExport(_) => ToolError::Configuration(detail),
+        PluginError::Memory(_)
+        | PluginError::FuelExhausted { .. }
+        | PluginError::MemoryLimit { .. } => ToolError::Script(detail),
     }
 }
 
@@ -5721,6 +5795,245 @@ mod tests {
         let r2 = plugin_outcome_to_tool_result(vec![], &bad);
         assert!(matches!(r2.status, ToolStatus::Error));
         assert!(r2.error.as_deref().unwrap().contains("boom"));
+    }
+
+    /// noetl/worker#420 — `kind: wasm` must honor the same `retry:` policy as
+    /// the registry kinds. A scripted catalog fails the first `fail_times`
+    /// resolves (one resolve per attempt), then serves `module`.
+    #[cfg(feature = "wasm-plugin")]
+    struct ScriptedPluginSource {
+        resolves: Arc<std::sync::atomic::AtomicU32>,
+        fail_times: u32,
+        module: Vec<u8>,
+    }
+
+    #[cfg(feature = "wasm-plugin")]
+    impl ScriptedPluginSource {
+        fn new(resolves: Arc<std::sync::atomic::AtomicU32>, fail_times: u32, module: &str) -> Self {
+            Self {
+                resolves,
+                fail_times,
+                module: module.as_bytes().to_vec(),
+            }
+        }
+    }
+
+    #[cfg(feature = "wasm-plugin")]
+    #[async_trait::async_trait]
+    impl crate::plugin::PluginSource for ScriptedPluginSource {
+        async fn fetch(
+            &self,
+            key: &crate::plugin::PluginKey,
+        ) -> Result<Vec<u8>, crate::plugin::PluginError> {
+            Err(crate::plugin::PluginError::NotLoaded(format!(
+                "scripted source does not serve fetch for {}",
+                key.path
+            )))
+        }
+
+        async fn resolve(
+            &self,
+            _path: &str,
+            _version: u32,
+        ) -> Result<(String, Vec<u8>), crate::plugin::PluginError> {
+            use std::sync::atomic::Ordering;
+            let n = self.resolves.fetch_add(1, Ordering::SeqCst) + 1;
+            if n <= self.fail_times {
+                return Err(crate::plugin::PluginError::Source(format!(
+                    "connection reset ({n})"
+                )));
+            }
+            Ok(("sha-scripted".to_string(), self.module.clone()))
+        }
+    }
+
+    #[cfg(feature = "wasm-plugin")]
+    fn wasm_retry_config(retry: Option<serde_json::Value>) -> ToolConfig {
+        let mut body = serde_json::json!({
+            "kind": "wasm",
+            "plugin": { "path": "system/echo", "version": 1 },
+            "args": { "k": "v" }
+        });
+        if let Some(retry) = retry {
+            body.as_object_mut()
+                .expect("object")
+                .insert("retry".to_string(), retry);
+        }
+        serde_json::from_value(body).expect("wasm tool config")
+    }
+
+    #[cfg(feature = "wasm-plugin")]
+    fn wasm_retry_command() -> Command {
+        Command {
+            command_id: "cmd-wasm-retry".to_string(),
+            execution_id: 1,
+            step: "echo".to_string(),
+            tool_kind: "wasm".to_string(),
+            input: serde_json::json!({}),
+            render_context: Default::default(),
+            attempts: 0,
+        }
+    }
+
+    /// Byte-ABI module with no `run` export: loads, then fails terminally.
+    #[cfg(feature = "wasm-plugin")]
+    const WASM_NO_RUN_WAT: &str = r#"
+(module
+  (memory (export "memory") 1)
+  (func (export "alloc") (param i32) (result i32) (i32.const 1024)))
+"#;
+
+    #[cfg(feature = "wasm-plugin")]
+    async fn run_scripted_wasm(
+        retry: Option<serde_json::Value>,
+        source: ScriptedPluginSource,
+    ) -> Result<noetl_tools::result::ToolResult, noetl_tools::error::ToolError> {
+        let executor = test_executor("http://127.0.0.1:9");
+        let dispatcher = crate::plugin::WasmDispatcher::with_limits(
+            Box::new(source),
+            crate::plugin::PluginLimits::unlimited(),
+        )
+        .expect("wasm dispatcher");
+        *executor.wasm_dispatcher.lock().await = dispatcher;
+        let config = wasm_retry_config(retry);
+        let command = wasm_retry_command();
+        let client = ControlPlaneClient::new("http://127.0.0.1:9");
+        executor
+            .dispatch_wasm_with_retry(&config, &command, &client)
+            .await
+    }
+
+    /// Transient catalog errors are retried `max_retries` times, with the
+    /// configured backoff, and a later success is returned.
+    #[cfg(feature = "wasm-plugin")]
+    #[tokio::test(start_paused = true)]
+    async fn wasm_step_retries_transient_source_failure_then_succeeds() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let resolves = Arc::new(AtomicU32::new(0));
+        let started = tokio::time::Instant::now();
+        let result = run_scripted_wasm(
+            Some(serde_json::json!({
+                "max_retries": 2,
+                "backoff": "fixed",
+                "initial_delay_ms": 100
+            })),
+            ScriptedPluginSource::new(resolves.clone(), 2, crate::plugin::ECHO_PLUGIN_WAT),
+        )
+        .await
+        .expect("transient source errors must be retried to success");
+        assert!(result.is_success());
+        assert_eq!(
+            resolves.load(Ordering::SeqCst),
+            3,
+            "1 initial run + 2 configured retries"
+        );
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::from_millis(200),
+            "two fixed 100ms backoffs"
+        );
+        use base64::Engine;
+        let encoded = result.data.as_ref().unwrap()["output_b64"]
+            .as_str()
+            .unwrap();
+        let output = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        assert_eq!(
+            output,
+            serde_json::to_vec(&serde_json::json!({ "k": "v" })).unwrap()
+        );
+    }
+
+    /// A wasm failure the shared classifier treats as terminal is not retried.
+    #[cfg(feature = "wasm-plugin")]
+    #[tokio::test]
+    async fn wasm_step_does_not_retry_a_terminal_wasm_error() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let resolves = Arc::new(AtomicU32::new(0));
+        let err = run_scripted_wasm(
+            Some(serde_json::json!({
+                "max_retries": 5,
+                "initial_delay_ms": 0
+            })),
+            ScriptedPluginSource::new(resolves.clone(), 0, WASM_NO_RUN_WAT),
+        )
+        .await
+        .expect_err("missing run export is terminal");
+        assert!(
+            matches!(err, noetl_tools::error::ToolError::Configuration(_)),
+            "missing export must be Configuration, got {err}"
+        );
+        assert!(err.to_string().contains("run"), "{err}");
+        assert_eq!(
+            resolves.load(Ordering::SeqCst),
+            1,
+            "a non-retryable wasm error must not be retried"
+        );
+    }
+
+    /// No `retry:` block keeps the old single attempt, even when the failure
+    /// would have been retryable.
+    #[cfg(feature = "wasm-plugin")]
+    #[tokio::test]
+    async fn wasm_step_without_retry_runs_once() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let resolves = Arc::new(AtomicU32::new(0));
+        let err = run_scripted_wasm(
+            None,
+            ScriptedPluginSource::new(resolves.clone(), 5, crate::plugin::ECHO_PLUGIN_WAT),
+        )
+        .await
+        .expect_err("the source error must surface");
+        assert!(
+            matches!(err, noetl_tools::error::ToolError::Io(_)),
+            "a catalog transport error is Io, got {err}"
+        );
+        assert_eq!(
+            resolves.load(Ordering::SeqCst),
+            1,
+            "without retry: the step runs once"
+        );
+    }
+
+    #[cfg(feature = "wasm-plugin")]
+    #[test]
+    fn wasm_plugin_errors_follow_the_shared_retry_classes() {
+        use crate::plugin::PluginError;
+        use noetl_tools::error::ToolError;
+
+        let map = |err| wasm_plugin_error_to_tool_error("system/echo", 1, "run", err);
+        let source = map(PluginError::Source("connection reset".into()));
+        let timeout = map(PluginError::Timeout {
+            path: "system/echo".into(),
+            ms: 1500,
+        });
+        let trap = map(PluginError::Invoke(anyhow::anyhow!("unreachable")));
+        let missing = map(PluginError::NotLoaded("absent".into()));
+        let fuel = map(PluginError::FuelExhausted {
+            path: "system/echo".into(),
+            fuel: 10,
+        });
+
+        assert!(matches!(source, ToolError::Io(_)));
+        assert!(matches!(timeout, ToolError::Timeout(2)));
+        assert!(matches!(trap, ToolError::ExecutionFailed(_)));
+        assert!(matches!(missing, ToolError::Configuration(_)));
+        assert!(matches!(fuel, ToolError::Script(_)));
+
+        let open = noetl_tools::retry::RetryConfig::default();
+        let timeout_only = noetl_tools::retry::RetryConfig::from_value(
+            &serde_json::json!({"retry_on": ["timeout"]}),
+        )
+        .unwrap();
+        assert!(open.should_retry_error(&source));
+        assert!(open.should_retry_error(&timeout));
+        assert!(open.should_retry_error(&trap));
+        assert!(!open.should_retry_error(&missing));
+        assert!(!open.should_retry_error(&fuel));
+        assert!(timeout_only.should_retry_error(&timeout));
+        assert!(!timeout_only.should_retry_error(&source));
+        assert!(!timeout_only.should_retry_error(&trap));
     }
 
     use noetl_arrow_cache::CacheConfig;
