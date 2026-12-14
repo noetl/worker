@@ -296,7 +296,21 @@ wasmtime = { version = "27", optional = true }
 # 6.4.0 (tools#140): Pub/Sub `publish` and lease-extend on the existing
 # `subscription` tool. No worker API change; the registry already dispatches
 # that tool, and the new operations are fields on its config.
-noetl-tools = "=6.4.0"
+# 6.4.1 (tools#142): http response-header redaction. No Rust API change, but
+# a playbook-visible behaviour change. Sensitive response headers in
+# `ToolResult.data.headers` now read `REDACTED` unless the step lists them
+# in `expose_response_headers`. They include `set-cookie`, `cookie`,
+# `authorization`, `x-auth-token`, `x-csrf-token`, `x-api-key`,
+# `x-goog-upload-url`, `mcp-session-id`, and any name ending in `-token`,
+# `-secret`, `-password`, `-api-key`, `-session-id` or `-authorization`.
+# A step opts in with `expose_response_headers: [...]`.
+# 6.4.2 (tools#144, tools#57): a 5s minimum poll window inside
+# `PubSubSource::poll`, for real Pub/Sub only. The worker still calls
+# `PollOptions::new` (resolved via `for_kind("")`, so the pubsub-specific
+# default never applies); the floor lives in the source. Real Pub/Sub polls
+# now wait at least 5s; emulator (`http://` endpoint), NATS, Kafka and EHDB
+# polls are unaffected.
+noetl-tools = "=6.4.2"
 
 # Shared execution core -- types and utilities shared with the noetl
 # CLI's local-mode runner.  Adoptions:
