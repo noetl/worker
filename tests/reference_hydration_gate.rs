@@ -144,21 +144,53 @@ fn the_predicate_still_treats_a_locator_as_collapsed_bulk() {
 }
 
 #[test]
+fn an_absent_key_beside_a_locator_is_not_treated_as_absent_in_the_payload() {
+    // noetl/server#595. `path_satisfiable`'s absent-key shortcut used
+    // `is_reference_stub`, which is false as soon as the object has any
+    // structural key beside the locator. A list-step summary
+    // `{_ref, _uri, status, data:{…}}` then reported `offers` satisfiable,
+    // the fetch never ran, and `{{ search.offers | default({}) }}` rendered
+    // `{}`. Any locator must disqualify the shortcut.
+    let body = fn_body(&production_source(), "path_satisfiable");
+    assert!(
+        body.contains("object_has_locator"),
+        "path_satisfiable's absent-key branch must treat any locator as\n\
+         not key-preserving. `is_reference_stub` is too narrow: a summary\n\
+         that also carries status/data skips the fetch (noetl/server#595)."
+    );
+    assert!(
+        !body.contains("is_reference_stub"),
+        "path_satisfiable went back to `is_reference_stub` for the absent-key\n\
+         shortcut. That predicate ignores a locator once the object also has\n\
+         structural keys, and an externalised list step renders as {{}}."
+    );
+}
+
+#[test]
 fn a_truncated_sample_is_never_mistaken_for_the_payload() {
     // The API returns the reference plus `extracted` metadata flagged
     // `_truncated`. It is a SAMPLE. An early cut of the playbook-side guard used
     // it and reported 1 hotel as though it were the whole answer — silently
     // wrong, which is strictly worse than empty, and it would have passed a
     // smoke test.
+    //
+    // That used to depend on `is_reference_stub` listing `extracted` as
+    // metadata. A list that forgot a metadata key treated
+    // `{_ref, extracted:{_truncated}}` as key-preserving. `object_has_locator`
+    // does not have that list: `_ref` alone disqualifies the shortcut
+    // (noetl/server#595).
     let src = production_source();
-    let stub = fn_body(&src, "is_reference_stub");
+    let locator = fn_body(&src, "object_has_locator");
     assert!(
-        stub.contains("extracted") || stub.contains("_truncated"),
-        "is_reference_stub no longer recognises reference METADATA keys.\n\
-         A container like {{_ref, extracted:{{_truncated, …}}}} is not a\n\
-         key-preserving summary, so \"absent in the summary => absent in the payload\"\n\
-         does not hold for it. Without this, `{{{{ step.data.rows }}}}` is answered\n\
-         from the truncated sample."
+        locator.contains("_ref"),
+        "object_has_locator must recognise `_ref`. Without it a truncated\n\
+         sample that also carries a locator is answered as if it were the payload."
+    );
+    let satisfiable = fn_body(&src, "path_satisfiable");
+    assert!(
+        satisfiable.contains("object_has_locator"),
+        "path_satisfiable must use object_has_locator for the absent-key\n\
+         shortcut, so a locator beside `extracted` still forces a fetch."
     );
 }
 
