@@ -4042,27 +4042,35 @@ fn flatten_task_sequence_data(data: &serde_json::Value) -> serde_json::Value {
     Value::Object(merged)
 }
 
-/// Envelope fields the pre-fetch summary already exposes. After a fetch they
-/// are copied onto the **top level** of the binding only, and only from that
-/// summary (the same object the locators come from). `status` and `exit_code`
-/// are written together from the summary, so one cannot come from a child
-/// while the other comes from the envelope. The other fields fill a gap and
-/// do not overwrite a lifted value. Nothing here is written inside `data`.
+/// Envelope fields copied onto the top level of the post-fetch binding when
+/// that key is still absent. A lifted child field wins, including a child's
+/// own `status`. Nothing here is written inside `data`.
 const ENVELOPE_FIELDS: &[&str] = &["status", "exit_code", "stderr", "stdout", "duration_ms"];
 
-fn backfill_binding_top_level(binding: &mut serde_json::Value, summary: &serde_json::Value) {
-    let (Some(obj), Some(src)) = (binding.as_object_mut(), summary.as_object()) else {
+/// `summarise_value` replaces a long string with `{_len}` and a truncated
+/// object with `{_truncated}` / `{_count}` / `{_keys}`. Those are not the
+/// field a fetch was supposed to restore.
+fn is_summary_marker(v: &serde_json::Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        o.contains_key("_len")
+            || o.contains_key("_truncated")
+            || o.contains_key("_count")
+            || o.contains_key("_keys")
+    })
+}
+
+fn backfill_binding_top_level(binding: &mut serde_json::Value, source: &serde_json::Value) {
+    let (Some(obj), Some(src)) = (binding.as_object_mut(), source.as_object()) else {
         return;
     };
     for key in ENVELOPE_FIELDS {
         let Some(v) = src.get(*key) else {
             continue;
         };
-        if *key == "status" || *key == "exit_code" {
-            obj.insert((*key).to_string(), v.clone());
-        } else {
-            obj.entry((*key).to_string()).or_insert_with(|| v.clone());
+        if is_summary_marker(v) {
+            continue;
         }
+        obj.entry((*key).to_string()).or_insert_with(|| v.clone());
     }
 }
 
@@ -4078,14 +4086,34 @@ fn binding_after_fetch(
     summary: Option<&serde_json::Value>,
     fetched: serde_json::Value,
 ) -> (serde_json::Value, serde_json::Value) {
+    // The fetched envelope has the real stdout/stderr and the fields a wide
+    // `data` can push off the end of `summarise_value`'s budget. The summary
+    // is only the fallback for a Feather rowset (no `status`) or any other
+    // payload that is not an envelope. Marker objects are never copied.
+    let field_source = if fetched
+        .as_object()
+        .is_some_and(|o| o.contains_key("status"))
+    {
+        let mut src = serde_json::Map::new();
+        if let Some(obj) = fetched.as_object() {
+            for key in ENVELOPE_FIELDS {
+                if let Some(v) = obj.get(*key) {
+                    src.insert((*key).to_string(), v.clone());
+                }
+            }
+        }
+        serde_json::Value::Object(src)
+    } else {
+        summary.cloned().unwrap_or(serde_json::Value::Null)
+    };
     let splice = flatten_single_tool_result(fetched);
     let mut binding = if splice.is_object() {
         flat_with_data(&splice)
     } else {
         serde_json::json!({ "data": splice.clone() })
     };
+    backfill_binding_top_level(&mut binding, &field_source);
     if let Some(summary) = summary {
-        backfill_binding_top_level(&mut binding, summary);
         if let Some(obj) = binding.as_object_mut() {
             if let Some(prev) = summary.as_object() {
                 for acc in ["_ref", "_store", "_uri"] {
@@ -5599,9 +5627,8 @@ mod tests {
     fn fetched_binding_keeps_status_and_exit_code() {
         use serde_json::json;
 
-        // Single label. The child has its own status. Top-level status and
-        // exit_code both come from the pre-fetch summary, not one from the
-        // child and one from the envelope.
+        // Single label. The child has its own status, so that stays. exit_code
+        // is only on the envelope and is filled in because the key is absent.
         let single = json!({
             "status": "success",
             "exit_code": 0,
@@ -5614,7 +5641,11 @@ mod tests {
         let bound = bound_after_fetch(&summary, single);
         assert_eq!(bound["generate_rows"]["rows"], json!([[1]]));
         assert_eq!(bound["rows"], json!([[1]]));
-        assert_eq!(bound["status"], summary["status"]);
+        assert_eq!(
+            bound["status"],
+            json!("child"),
+            "a lifted child status stays"
+        );
         assert_eq!(bound["exit_code"], summary["exit_code"]);
         assert_eq!(bound["duration_ms"], json!(4));
         assert_eq!(bound["data"]["rows"], json!([[1]]));
@@ -5711,6 +5742,77 @@ mod tests {
         assert_eq!(bound["data"], json!([1, 2, 3]));
         assert_eq!(bound["status"], json!("success"));
         assert_eq!(bound["exit_code"], json!(1));
+    }
+
+    #[test]
+    fn backfill_uses_the_fetched_envelope_not_summary_markers() {
+        use serde_json::json;
+
+        // Production summary: a long stdout collapses to `{_len}` and must
+        // not be what the post-fetch binding renders.
+        let stdout = "S".repeat(MAX_EXTRACTED_SCALAR_BYTES + 80);
+        let stderr = "e".repeat(MAX_EXTRACTED_SCALAR_BYTES + 40);
+        let wide_text = json!({
+            "status": "success",
+            "exit_code": 0,
+            "stdout": stdout,
+            "stderr": stderr,
+            "duration_ms": 9,
+            "data": { "emit": { "ok": true } },
+        });
+        let summary = build_extracted(&wide_text);
+        assert_eq!(summary["stdout"]["_len"], json!(stdout.len()));
+        assert_eq!(summary["stderr"]["_len"], json!(stderr.len()));
+        let bound = bound_after_fetch(&summary, wide_text);
+        assert_eq!(bound["stdout"], json!(stdout));
+        assert_eq!(bound["stderr"], json!(stderr));
+        assert_eq!(bound["status"], json!("success"));
+        assert_eq!(bound["exit_code"], json!(0));
+        assert!(bound["stdout"].get("_len").is_none());
+
+        // `data` sorts before `exit_code` and `status`. Enough inline strings
+        // under `data` spend the extract budget, so the summary never records
+        // those later keys. The fetched envelope still has them.
+        let mut wide = serde_json::Map::new();
+        for i in 0..40 {
+            wide.insert(format!("field{i:02}"), json!("y".repeat(200)));
+        }
+        let truncated = json!({
+            "data": wide,
+            "duration_ms": 3,
+            "exit_code": 7,
+            "status": "success",
+            "stderr": "",
+            "stdout": "short",
+        });
+        let summary = build_extracted(&truncated);
+        assert!(
+            summary.get("status").is_none() && summary.get("exit_code").is_none(),
+            "the fixture must truncate before status and exit_code, got {summary}"
+        );
+        assert_eq!(summary["_truncated"], json!(true));
+        let bound = bound_after_fetch(&summary, truncated);
+        assert_eq!(bound["status"], json!("success"));
+        assert_eq!(bound["exit_code"], json!(7));
+        assert_eq!(bound["stdout"], json!("short"));
+        assert_eq!(bound["field00"], json!("y".repeat(200)));
+
+        // Feather decode has no `status`. Fall back to the summary, and skip
+        // a `{_len}` marker rather than rendering it as stdout.
+        let feather = json!({ "columns": ["id"], "rows": [[1]] });
+        let summary = json!({
+            "status": "success",
+            "exit_code": 2,
+            "stdout": { "_len": 9000 },
+        });
+        let bound = bound_after_fetch(&summary, feather);
+        assert_eq!(bound["rows"], json!([[1]]));
+        assert_eq!(bound["status"], json!("success"));
+        assert_eq!(bound["exit_code"], json!(2));
+        assert!(
+            bound.get("stdout").is_none(),
+            "a summary marker is not stdout"
+        );
     }
 
     // --- #104 R02b: stamp the logical URI on over-budget references ---
@@ -8002,7 +8104,7 @@ mod tests {
             "stdout": "",
             "duration_ms": 1,
             "data": {
-                "offers": {
+                "offer_call": {
                     "content": "offers-content",
                     "control_data": { "n": 1 },
                     "data": { "offers": blob },
@@ -8015,7 +8117,8 @@ mod tests {
 
     /// noetl/server#595. A one-item list step whose result crosses the inline
     /// budget must stay reachable at the same paths as an inline one:
-    /// `search.offers` (the label) and `search.data.offers` (the lifted child).
+    /// `search.offer_call` (the label) and `search.data.offers` (the lifted
+    /// child field, which is not the label).
     ///
     /// Sizes are the ones from the report: about 5 KB stays inline and is
     /// rendered through the same flatten an inline consumer uses; about
@@ -8038,7 +8141,7 @@ mod tests {
         // `context.data`). Check that shape, not only what was stored.
         {
             let small = offers_tool_context(4 * 1024);
-            let blob = small["data"]["offers"]["data"]["offers"]
+            let blob = small["data"]["offer_call"]["data"]["offers"]
                 .as_str()
                 .expect("blob")
                 .to_string();
@@ -8067,9 +8170,9 @@ mod tests {
             assert_eq!(emitted["context"], small);
             let rendered = flatten_single_tool_result(emitted["context"].clone());
             assert_eq!(
-                rendered["offers"]["data"]["offers"].as_str(),
+                rendered["offer_call"]["data"]["offers"].as_str(),
                 Some(blob.as_str()),
-                "inline {{ search.offers }} renders the child"
+                "inline {{ search.offer_call }} renders the child"
             );
             assert_eq!(
                 rendered["data"]["offers"].as_str(),
@@ -8093,7 +8196,7 @@ mod tests {
             ),
         ] {
             let context = offers_tool_context(blob_len);
-            let blob = context["data"]["offers"]["data"]["offers"]
+            let blob = context["data"]["offer_call"]["data"]["offers"]
                 .as_str()
                 .expect("blob")
                 .to_string();
@@ -8145,16 +8248,16 @@ mod tests {
             // label sits under `data` and the bulk string is a `_len` marker.
             let mut summary = emitted["reference"]["extracted"].clone();
             assert!(
-                summary.get("offers").is_none(),
+                summary.get("offer_call").is_none(),
                 "{label}: extracted must not already be the flattened user data"
             );
-            assert_eq!(summary["data"]["offers"]["content"], "offers-content");
+            assert_eq!(summary["data"]["offer_call"]["content"], "offers-content");
             assert!(
-                summary["data"]["offers"]["data"]["offers"]
+                summary["data"]["offer_call"]["data"]["offers"]
                     .get("_len")
                     .is_some(),
                 "{label}: the bulk string must be summarised, got {}",
-                summary["data"]["offers"]["data"]["offers"]
+                summary["data"]["offer_call"]["data"]["offers"]
             );
             if let Some(obj) = summary.as_object_mut() {
                 for key in ["_ref", "_uri"] {
@@ -8176,10 +8279,13 @@ mod tests {
 
             // One path per resolve. A template that names both hides a path
             // the summary can already answer, because any unsatisfiable path
-            // fetches the payload for the whole step.
+            // fetches the payload for the whole step. The second path is the
+            // bulk string inside the child. `data.offers` is only the lifted
+            // field, so it is not a key of the envelope summary and would not
+            // by itself ask for a fetch.
             for template_src in [
-                r#"{"offers":"{{ search.offers | default({}) }}"}"#,
-                r#"{"lifted":"{{ search.data.offers }}"}"#,
+                r#"{"call":"{{ search.offer_call | default({}) }}"}"#,
+                r#"{"blob":"{{ search.data.offer_call.data.offers }}"}"#,
             ] {
                 let mut variables = std::collections::HashMap::new();
                 variables.insert("search".to_string(), summary.clone());
@@ -8187,29 +8293,29 @@ mod tests {
                 resolve_context_references(&mut variables, template_src, &client).await;
                 let bound = variables.get("search").expect("binding present");
                 assert_eq!(
-                    bound["offers"]["content"],
+                    bound["offer_call"]["content"],
                     serde_json::json!("offers-content"),
-                    "{label} {template_src}: search.offers.content"
+                    "{label} {template_src}: search.offer_call.content"
                 );
                 assert_eq!(
-                    bound["offers"]["isError"],
+                    bound["offer_call"]["isError"],
                     serde_json::json!(false),
                     "{label} {template_src}: isError"
                 );
                 assert_eq!(
-                    bound["offers"]
+                    bound["offer_call"]
                         .as_object()
-                        .expect("offers object")
+                        .expect("offer_call object")
                         .keys()
                         .collect::<Vec<_>>(),
-                    inline_shape["offers"]
+                    inline_shape["offer_call"]
                         .as_object()
-                        .expect("inline offers")
+                        .expect("inline offer_call")
                         .keys()
                         .collect::<Vec<_>>(),
-                    "{label} {template_src}: search.offers keys"
+                    "{label} {template_src}: search.offer_call keys"
                 );
-                let labeled = bound["offers"]["data"]["offers"].as_str().unwrap_or("");
+                let labeled = bound["offer_call"]["data"]["offers"].as_str().unwrap_or("");
                 let lifted = bound["data"]["offers"].as_str().unwrap_or("");
                 assert_eq!(
                     labeled.len(),
