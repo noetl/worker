@@ -4042,85 +4042,61 @@ fn flatten_task_sequence_data(data: &serde_json::Value) -> serde_json::Value {
     Value::Object(merged)
 }
 
-/// Envelope fields the pre-fetch summary already exposes. After a fetch the
-/// binding is replaced by the flattened user data, so a template that also
-/// reads `{{ step.status }}` or `{{ step.exit_code }}` would lose them.
-/// Copied back only when flatten did not set the key: a lifted child field
-/// or a label of the same name wins.
+/// Envelope fields the pre-fetch summary already exposes. After a fetch they
+/// are copied onto the **top level** of the binding only, and only from that
+/// summary (the same object the locators come from). `status` and `exit_code`
+/// are written together from the summary, so one cannot come from a child
+/// while the other comes from the envelope. The other fields fill a gap and
+/// do not overwrite a lifted value. Nothing here is written inside `data`.
 const ENVELOPE_FIELDS: &[&str] = &["status", "exit_code", "stderr", "stdout", "duration_ms"];
 
-/// Fill envelope fields onto flattened user data where the key is absent.
-///
-/// `data` is different. When it is missing, [`flat_with_data`] (and the
-/// server's `build_context`) synthesize it from the flattened object, which
-/// keeps `{{ step.data.<label> }}` and `{{ step.data.rows }}`. When a child's
-/// own `data` field was lifted, that *replaces* the labeled map and the other
-/// labels disappear from `step.data`. Put the envelope's labeled map back in
-/// that case only. The label object still holds the child's `data`.
-fn backfill_envelope_fields(
-    envelope: &serde_json::Value,
-    flattened: serde_json::Value,
-) -> serde_json::Value {
-    use serde_json::{Map, Value};
-    let Some(env) = envelope.as_object() else {
-        return flattened;
+fn backfill_binding_top_level(binding: &mut serde_json::Value, summary: &serde_json::Value) {
+    let (Some(obj), Some(src)) = (binding.as_object_mut(), summary.as_object()) else {
+        return;
     };
-    if !env.contains_key("status") {
-        return flattened;
-    }
-    match flattened {
-        Value::Object(mut obj) => {
-            for key in ENVELOPE_FIELDS {
-                if let Some(v) = env.get(*key) {
-                    obj.entry((*key).to_string()).or_insert_with(|| v.clone());
-                }
-            }
-            if let Some(env_data) = env.get("data") {
-                if obj
-                    .get("data")
-                    .is_some_and(|current| labeled_data_was_replaced(env_data, current))
-                {
-                    obj.insert("data".to_string(), env_data.clone());
-                }
-            }
-            Value::Object(obj)
-        }
-        other => {
-            // `data` was not an object, so the flattened value is that payload
-            // and the envelope fields have nowhere to sit. Wrap it.
-            let mut obj = Map::new();
-            obj.insert(
-                "data".to_string(),
-                env.get("data").cloned().unwrap_or(other),
-            );
-            for key in ENVELOPE_FIELDS {
-                if let Some(v) = env.get(*key) {
-                    obj.insert((*key).to_string(), v.clone());
-                }
-            }
-            Value::Object(obj)
+    for key in ENVELOPE_FIELDS {
+        let Some(v) = src.get(*key) else {
+            continue;
+        };
+        if *key == "status" || *key == "exit_code" {
+            obj.insert((*key).to_string(), v.clone());
+        } else {
+            obj.entry((*key).to_string()).or_insert_with(|| v.clone());
         }
     }
 }
 
-/// True when `current` is not the labeled task map: a child's `data` was
-/// lifted over it, and at least one label is no longer addressable at
-/// `step.data.<label>`.
-fn labeled_data_was_replaced(
-    envelope_data: &serde_json::Value,
-    current: &serde_json::Value,
-) -> bool {
-    use serde_json::Value;
-    let Some(labels) = envelope_data.as_object() else {
-        return false;
+/// `(binding, splice)`.
+///
+/// `splice` is the flattened user data, with no envelope fields. [`flat_with_data`]
+/// runs before the backfill, so a synthetic `step.data` is a copy of that user
+/// data and does not pick up `status` / `exit_code` / `stderr` / `stdout` /
+/// `duration_ms`. When `data` is not an object, the binding is
+/// `{data: <that value>, …envelope fields}` — base's post-fetch shape, not the
+/// inline one, which leaves `step` as the bare value.
+fn binding_after_fetch(
+    summary: Option<&serde_json::Value>,
+    fetched: serde_json::Value,
+) -> (serde_json::Value, serde_json::Value) {
+    let splice = flatten_single_tool_result(fetched);
+    let mut binding = if splice.is_object() {
+        flat_with_data(&splice)
+    } else {
+        serde_json::json!({ "data": splice.clone() })
     };
-    if labels.is_empty() || !labels.values().all(Value::is_object) {
-        return false;
+    if let Some(summary) = summary {
+        backfill_binding_top_level(&mut binding, summary);
+        if let Some(obj) = binding.as_object_mut() {
+            if let Some(prev) = summary.as_object() {
+                for acc in ["_ref", "_store", "_uri"] {
+                    if let Some(v) = prev.get(acc) {
+                        obj.entry(acc.to_string()).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+        }
     }
-    let Some(cur) = current.as_object() else {
-        return true;
-    };
-    labels.keys().any(|label| !cur.contains_key(label))
+    (binding, splice)
 }
 
 /// Splice resolved full `data` back into a step result where
@@ -4250,24 +4226,14 @@ async fn resolve_context_references(
                 // step level (`{{ start.rows }}`, not `{{ start.<tool>.rows }}`).
                 // Without this, the flag-off / fail-safe-fallback legacy path
                 // binds a divergent shape and breaks parity with the GCS path.
-                let flattened = flatten_single_tool_result(data.clone());
-                let data = backfill_envelope_fields(&data, flattened);
-                // Preserve the locator accessors so a template that binds bulk
-                // AND `{{ step._ref }}` keeps both after the splice.
-                let mut flat = flat_with_data(&data);
-                if let (Some(flat_obj), Some(serde_json::Value::Object(prev))) =
-                    (flat.as_object_mut(), summary)
-                {
-                    for acc in ["_ref", "_store", "_uri"] {
-                        if let Some(v) = prev.get(acc) {
-                            flat_obj.entry(acc.to_string()).or_insert_with(|| v.clone());
-                        }
-                    }
-                }
+                let (flat, splice) = binding_after_fetch(summary, data);
                 variables.insert(name.clone(), flat);
                 if let Some(serde_json::Value::Object(steps)) = variables.get_mut("steps") {
                     if let Some(result) = steps.get_mut(&name) {
-                        splice_resolved(result, data);
+                        // The spliced value is the flattened user data from
+                        // before the top-level backfill, so `extract_user_data`
+                        // does not see envelope fields.
+                        splice_resolved(result, splice);
                     }
                 }
             }
@@ -5597,21 +5563,45 @@ mod tests {
         assert_eq!(collided["status"], json!("ok"));
     }
 
-    /// The value `resolve_context_references` binds after a fetch. Flatten
-    /// drops envelope fields the pre-fetch summary already answered
-    /// (`status`, `exit_code`). Copy them back when the flattened object does
-    /// not have the key. A lifted `status` wins.
-    fn bound_after_fetch(envelope: serde_json::Value) -> serde_json::Value {
-        let flattened = flatten_single_tool_result(envelope.clone());
-        flat_with_data(&backfill_envelope_fields(&envelope, flattened))
+    /// Pre-fetch summary: the envelope scalars, not the fetched child.
+    fn summary_of(envelope: &serde_json::Value) -> serde_json::Value {
+        let mut summary = serde_json::Map::new();
+        if let Some(obj) = envelope.as_object() {
+            for key in ENVELOPE_FIELDS {
+                if let Some(v) = obj.get(*key) {
+                    summary.insert((*key).to_string(), v.clone());
+                }
+            }
+        }
+        serde_json::Value::Object(summary)
+    }
+
+    fn bound_after_fetch(
+        summary: &serde_json::Value,
+        fetched: serde_json::Value,
+    ) -> serde_json::Value {
+        binding_after_fetch(Some(summary), fetched).0
+    }
+
+    /// Fields the backfill adds at the top level. A lifted child `status` may
+    /// still sit inside `step.data`; these four are never user data.
+    fn assert_data_has_no_envelope_fields(bound: &serde_json::Value) {
+        let data = &bound["data"];
+        for key in ["exit_code", "stderr", "stdout", "duration_ms"] {
+            assert!(
+                data.get(key).is_none(),
+                "step.data must not carry envelope field {key}, got {data}"
+            );
+        }
     }
 
     #[test]
     fn fetched_binding_keeps_status_and_exit_code() {
         use serde_json::json;
 
-        // Single label. The child has its own status, so that wins. exit_code
-        // exists only on the envelope and must survive the fetch.
+        // Single label. The child has its own status. Top-level status and
+        // exit_code both come from the pre-fetch summary, not one from the
+        // child and one from the envelope.
         let single = json!({
             "status": "success",
             "exit_code": 0,
@@ -5620,13 +5610,20 @@ mod tests {
             "duration_ms": 4,
             "data": { "generate_rows": { "columns": ["id"], "rows": [[1]], "status": "child" } },
         });
-        let bound = bound_after_fetch(single);
+        let summary = summary_of(&single);
+        let bound = bound_after_fetch(&summary, single);
         assert_eq!(bound["generate_rows"]["rows"], json!([[1]]));
         assert_eq!(bound["rows"], json!([[1]]));
-        assert_eq!(bound["status"], json!("child"), "lifted status wins");
-        assert_eq!(bound["exit_code"], json!(0));
+        assert_eq!(bound["status"], summary["status"]);
+        assert_eq!(bound["exit_code"], summary["exit_code"]);
         assert_eq!(bound["duration_ms"], json!(4));
         assert_eq!(bound["data"]["rows"], json!([[1]]));
+        assert_eq!(
+            bound["data"]["status"],
+            json!("child"),
+            "step.data keeps the lifted child status, not the envelope's"
+        );
+        assert_data_has_no_envelope_fields(&bound);
 
         // Multi label. Neither child has status or exit_code.
         let multi = json!({
@@ -5634,16 +5631,20 @@ mod tests {
             "exit_code": 3,
             "data": { "tool_a": { "x": 1 }, "tool_b": { "y": 2 } },
         });
-        let bound = bound_after_fetch(multi);
+        let summary = summary_of(&multi);
+        let bound = bound_after_fetch(&summary, multi);
         assert_eq!(bound["tool_a"]["x"], json!(1));
         assert_eq!(bound["tool_b"]["y"], json!(2));
-        assert_eq!(bound["status"], json!("success"));
-        assert_eq!(bound["exit_code"], json!(3));
+        assert_eq!(bound["status"], summary["status"]);
+        assert_eq!(bound["exit_code"], summary["exit_code"]);
         assert_eq!(bound["data"]["tool_a"]["x"], json!(1));
         assert_eq!(bound["data"]["tool_b"]["y"], json!(2));
+        assert!(bound["data"].get("status").is_none());
+        assert_data_has_no_envelope_fields(&bound);
 
-        // A child's `data` replaces the labeled map. Put the labeled map back
-        // so `step.data.tool_b` still resolves. The child's data stays on the label.
+        // A child's `data` is lifted. Do not put the labeled map back: that
+        // made `{{ step.data.executed }}` empty for `{init_action: {data: …}}`.
+        // `step.data` is the child's data. The other label stays at the top.
         let replaced = json!({
             "status": "success",
             "exit_code": 3,
@@ -5652,13 +5653,37 @@ mod tests {
                 "tool_b": { "y": 2 },
             },
         });
-        let bound = bound_after_fetch(replaced);
-        assert_eq!(bound["status"], json!("success"));
-        assert_eq!(bound["exit_code"], json!(3));
+        let bound = bound_after_fetch(&summary_of(&replaced), replaced);
         assert_eq!(bound["tool_a"]["data"]["n"], json!(1));
-        assert_eq!(bound["data"]["tool_a"]["x"], json!(1));
-        assert_eq!(bound["data"]["tool_b"]["y"], json!(2));
+        assert_eq!(bound["tool_b"]["y"], json!(2));
+        assert_eq!(bound["data"]["n"], json!(1));
+        assert!(bound["data"].get("tool_b").is_none());
         assert_eq!(bound["x"], json!(1), "lifted fields stay at the top");
+        assert_data_has_no_envelope_fields(&bound);
+
+        // The server's documented single-task shape. After a fetch,
+        // `step.data.executed` is the lifted child field.
+        let init_action = json!({
+            "status": "success",
+            "exit_code": 0,
+            "stderr": "",
+            "stdout": "",
+            "duration_ms": 79,
+            "data": {
+                "init_action": {
+                    "data": { "executed": true },
+                    "message": "Start step executed with action type",
+                    "status": "success"
+                }
+            },
+        });
+        let bound = bound_after_fetch(&summary_of(&init_action), init_action);
+        assert_eq!(bound["data"]["executed"], json!(true));
+        assert_eq!(bound["init_action"]["data"]["executed"], json!(true));
+        assert_eq!(bound["status"], json!("success"));
+        assert_eq!(bound["exit_code"], json!(0));
+        assert!(bound["data"].get("status").is_none());
+        assert_data_has_no_envelope_fields(&bound);
 
         // Scalar label. `step.echo`, `step.status`, and `step.exit_code`.
         let scalar = json!({
@@ -5667,12 +5692,25 @@ mod tests {
             "stderr": "",
             "data": { "echo": "hi" },
         });
-        let bound = bound_after_fetch(scalar);
+        let bound = bound_after_fetch(&summary_of(&scalar), scalar);
         assert_eq!(bound["echo"], json!("hi"));
         assert_eq!(bound["status"], json!("success"));
         assert_eq!(bound["exit_code"], json!(0));
         assert_eq!(bound["data"]["echo"], json!("hi"));
         assert_eq!(bound["stderr"], json!(""));
+        assert_data_has_no_envelope_fields(&bound);
+
+        // Non-object `data`. The binding is `{data: <value>, status, …}`.
+        // Inline would leave `step` as the bare value.
+        let list = json!({
+            "status": "success",
+            "exit_code": 1,
+            "data": [1, 2, 3],
+        });
+        let bound = bound_after_fetch(&summary_of(&list), list);
+        assert_eq!(bound["data"], json!([1, 2, 3]));
+        assert_eq!(bound["status"], json!("success"));
+        assert_eq!(bound["exit_code"], json!(1));
     }
 
     // --- #104 R02b: stamp the logical URI on over-budget references ---
@@ -8044,9 +8082,15 @@ mod tests {
             );
         }
 
-        for (label, blob_len, lo, hi) in [
-            ("400kb", 400 * 1024, 350 * 1024, 500 * 1024),
-            ("1300kb", 1300 * 1024, 1200 * 1024, 1500 * 1024),
+        for (label, blob_len, lo, hi, execution_id) in [
+            ("400kb", 400 * 1024, 350 * 1024, 500 * 1024, 595_400_i64),
+            (
+                "1300kb",
+                1300 * 1024,
+                1200 * 1024,
+                1500 * 1024,
+                595_1300_i64,
+            ),
         ] {
             let context = offers_tool_context(blob_len);
             let blob = context["data"]["offers"]["data"]["offers"]
@@ -8069,7 +8113,7 @@ mod tests {
             let mut emitted = build_call_done_result(
                 &context,
                 "COMPLETED",
-                595,
+                execution_id,
                 "search",
                 &std::collections::HashMap::new(),
                 cache.as_ref(),
@@ -8081,7 +8125,7 @@ mod tests {
             // Production stamps `reference.uri` after `build_call_done_result`.
             stamp_logical_uri(
                 &mut emitted,
-                595,
+                execution_id,
                 "search",
                 &std::collections::HashMap::new(),
             );
@@ -8192,19 +8236,30 @@ mod tests {
                     serde_json::json!("success"),
                     "{label} {template_src}: status must survive the fetch"
                 );
+                assert!(
+                    bound["data"].get("exit_code").is_none(),
+                    "{label} {template_src}: exit_code leaked into step.data"
+                );
             }
 
-            // decide_tier writes one object. This payload is not tabular, so
-            // the key is `.json`. resolve_by_urn tries Feather first, misses,
-            // and reads that object.
-            let keys: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
+            // This case's object only. The two sizes share a store, and a
+            // shared ".json exists" check would let the 1.3 MB case pass on
+            // the 400 KB object. The key contains `execution=<id>`.
+            let eid = format!("execution={execution_id}");
+            let keys: Vec<String> = objects
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|k| k.contains(&eid))
+                .cloned()
+                .collect();
             assert!(
                 keys.iter().any(|k| k.ends_with(".json")),
-                "{label}: expected a JSON-tier object, got {keys:?}"
+                "{label}: expected a JSON-tier object for {eid}, got {keys:?}"
             );
             assert!(
                 keys.iter().all(|k| !k.ends_with(".feather")),
-                "{label}: a feather object would have served the fetch without the label, got {keys:?}"
+                "{label}: a feather object for {eid} would have served the fetch without the label, got {keys:?}"
             );
         }
 
