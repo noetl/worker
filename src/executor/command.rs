@@ -4385,9 +4385,24 @@ fn parse_accessor_chain(bytes: &[u8], mut pos: usize) -> Vec<String> {
     path
 }
 
+/// A located tool envelope: `status`, a `data` object, and a locator.
+///
+/// Its `data` is the label map. After flatten, child fields are lifted onto
+/// `data`, so a path such as `data.offers` or `data.executed` can be absent
+/// here and present on the inline binding.
+fn locator_envelope(summary: &serde_json::Value) -> bool {
+    let Some(o) = summary.as_object() else {
+        return false;
+    };
+    object_has_locator(o)
+        && o.contains_key("status")
+        && o.get("data").is_some_and(|d| d.is_object())
+}
+
 /// Is `path` resolvable off the bounded summary without the full payload?
 fn path_satisfiable(summary: &serde_json::Value, path: &[String]) -> bool {
     use serde_json::Value;
+    let envelope = locator_envelope(summary);
     let mut cur = summary;
     for (i, seg) in path.iter().enumerate() {
         // The injected locator accessors are always present scalars.
@@ -4418,7 +4433,22 @@ fn path_satisfiable(summary: &serde_json::Value, path: &[String]) -> bool {
                 // satisfiable. The fetch never ran and
                 // `{{ step.offers | default({}) }}` rendered `{}`
                 // (noetl/server#595). Any locator disqualifies the inference.
-                None => return !o.contains_key("_truncated") && !object_has_locator(o),
+                //
+                // A path under `data` on a located envelope is the same class.
+                // The summary's `data` is the label map, so `data.offers` and
+                // `data.executed` miss, look satisfiable, and render `{}`.
+                // Those keys exist after flatten. A key the summary does hold
+                // (`data.<label>.status`) still takes the `Some` branch and
+                // does not fetch.
+                None => {
+                    if o.contains_key("_truncated") || object_has_locator(o) {
+                        return false;
+                    }
+                    if envelope && i >= 1 && path.first().is_some_and(|s| s == "data") {
+                        return false;
+                    }
+                    return true;
+                }
                 Some(v) => cur = v,
             },
             Value::Array(a) => {
@@ -5798,21 +5828,94 @@ mod tests {
         assert_eq!(bound["field00"], json!("y".repeat(200)));
 
         // Feather decode has no `status`. Fall back to the summary, and skip
-        // a `{_len}` marker rather than rendering it as stdout.
+        // every summary marker, not only `{_len}`.
         let feather = json!({ "columns": ["id"], "rows": [[1]] });
         let summary = json!({
             "status": "success",
             "exit_code": 2,
             "stdout": { "_len": 9000 },
+            "stderr": { "_truncated": true },
+            "duration_ms": { "_count": 1, "_keys": ["x"] },
         });
         let bound = bound_after_fetch(&summary, feather);
         assert_eq!(bound["rows"], json!([[1]]));
         assert_eq!(bound["status"], json!("success"));
         assert_eq!(bound["exit_code"], json!(2));
+        assert!(bound.get("stdout").is_none(), "a _len marker is not stdout");
         assert!(
-            bound.get("stdout").is_none(),
-            "a summary marker is not stdout"
+            bound.get("stderr").is_none(),
+            "a _truncated marker is not stderr"
         );
+        assert!(
+            bound.get("duration_ms").is_none(),
+            "a _count/_keys marker is not duration_ms"
+        );
+    }
+
+    #[test]
+    fn lifted_data_path_on_a_locator_envelope_fetches() {
+        // `{init_action: {data: {executed: true}}}`. The summary's `data` is
+        // the label map, so `data.executed` is absent there and present after
+        // flatten. A located envelope must fetch. The same miss on an inline
+        // result (no locator) stays "not in the payload". A field the summary
+        // actually holds does not fetch.
+        let summary = serde_json::json!({
+            "status": "success",
+            "exit_code": 0,
+            "_ref": "noetl://execution/1/result/start/9",
+            "_uri": "noetl://default/default/results/1/start/0/0/1",
+            "data": {
+                "init_action": {
+                    "data": { "executed": true },
+                    "message": "Start step executed with action type",
+                    "status": "success"
+                }
+            },
+        });
+        assert!(step_needs_bulk_resolution(
+            r#"{"ok":"{{ step.data.executed }}"}"#,
+            "step",
+            Some(&summary),
+        ));
+        assert!(!step_needs_bulk_resolution(
+            r#"{"s":"{{ step.data.init_action.status }}"}"#,
+            "step",
+            Some(&summary),
+        ));
+        assert!(!step_needs_bulk_resolution(
+            r#"{"s":"{{ step.status }}"}"#,
+            "step",
+            Some(&summary),
+        ));
+
+        let inline = serde_json::json!({
+            "status": "success",
+            "data": {
+                "init_action": {
+                    "data": { "executed": true },
+                    "status": "success"
+                }
+            },
+        });
+        assert!(!step_needs_bulk_resolution(
+            r#"{"ok":"{{ step.data.executed }}"}"#,
+            "step",
+            Some(&inline),
+        ));
+
+        let fetched = serde_json::json!({
+            "status": "success",
+            "exit_code": 0,
+            "data": {
+                "init_action": {
+                    "data": { "executed": true },
+                    "message": "Start step executed with action type",
+                    "status": "success"
+                }
+            },
+        });
+        let bound = bound_after_fetch(&summary, fetched);
+        assert_eq!(bound["data"]["executed"], serde_json::json!(true));
     }
 
     // --- #104 R02b: stamp the logical URI on over-budget references ---
@@ -8124,7 +8227,7 @@ mod tests {
     /// rendered through the same flatten an inline consumer uses; about
     /// 400 KB and 1.3 MB externalise. The flat binding is the emitted
     /// `reference.extracted` plus the locators, and `reference` stays on the
-    /// steps entry. `search.offers` and `search.data.offers` are resolved
+    /// steps entry. The label and `search.data.offers` are resolved
     /// separately so one path cannot fetch on behalf of the other.
     #[tokio::test]
     async fn externalised_list_step_keeps_offers_at_the_inline_paths() {
@@ -8279,13 +8382,12 @@ mod tests {
 
             // One path per resolve. A template that names both hides a path
             // the summary can already answer, because any unsatisfiable path
-            // fetches the payload for the whole step. The second path is the
-            // bulk string inside the child. `data.offers` is only the lifted
-            // field, so it is not a key of the envelope summary and would not
-            // by itself ask for a fetch.
+            // fetches the payload for the whole step. `data.offers` is the
+            // lifted field: it is not a key of the envelope's label map, and
+            // that miss must still fetch.
             for template_src in [
                 r#"{"call":"{{ search.offer_call | default({}) }}"}"#,
-                r#"{"blob":"{{ search.data.offer_call.data.offers }}"}"#,
+                r#"{"lifted":"{{ search.data.offers }}"}"#,
             ] {
                 let mut variables = std::collections::HashMap::new();
                 variables.insert("search".to_string(), summary.clone());
