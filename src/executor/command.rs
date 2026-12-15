@@ -3984,22 +3984,22 @@ fn reference_locators(result: &serde_json::Value) -> Option<(String, Option<Stri
     find_locator(result, 0)
 }
 
-/// Normalize a resolved payload to the **flattened single-tool shape** so the
-/// legacy `resolve_ref` fallback binds identically to resolve-by-URN and inline
-/// (#104 Phase C, OQ6 — B1).
+/// Normalize a resolved payload so a single-tool step binds like an inline one
+/// (#104 Phase C, OQ6 — B1; [noetl/server#595](https://github.com/noetl/server/issues/595)).
 ///
-/// `resolve_ref` returns the authoritative tool-result ENVELOPE
-/// `{data:{<tool>:<result>}, status, exit_code, stderr, stdout, duration_ms}`.
-/// For a **single-tool** step, inline execution and the resolve-by-URN tier both
-/// expose the one tool's result at step level (so `{{ start.rows }}` resolves,
-/// not `{{ start.<tool>.rows }}`). Mirror that: when the payload is a tool
-/// envelope (`status` + `data`) whose `data` holds exactly one tool's object
-/// result, the user-data IS that result.
+/// `resolve_ref` / the JSON tier return the tool-result envelope
+/// `{data:{<label>:<result>}, status, exit_code, stderr, stdout, duration_ms}`.
+/// A one-item list step (`tool: [{offers: …}]`) stores exactly one label under
+/// `data`. Inline, the server's `flatten_task_sequence_data` **keeps that
+/// label** and also copies the child's fields up, so `{{ step.offers }}` and
+/// `{{ step.rows }}` both resolve. Do the same here. Returning only the child
+/// drops the label; once the result is externalised, `{{ step.offers |
+/// default({}) }}` renders `{}`.
 ///
-/// Left **unchanged** for: a payload that is already the flat user-data (no
+/// Left **unchanged** for: a payload that is already flat user-data (no
 /// `status` key — e.g. resolve-by-URN's `{columns, rows}`, so this is
-/// idempotent), and **multi-tool** envelopes (`data` with >1 key — the
-/// tool-keyed shape is preserved).
+/// idempotent), a **multi-label** `data` map (every label was already kept),
+/// and a single value that is not an object.
 fn flatten_single_tool_result(data: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     let Value::Object(ref o) = data else {
@@ -4010,11 +4010,19 @@ fn flatten_single_tool_result(data: serde_json::Value) -> serde_json::Value {
     if !o.contains_key("status") {
         return data;
     }
-    if let Some(Value::Object(d)) = o.get("data") {
-        if d.len() == 1 {
-            if let Some(inner @ Value::Object(_)) = d.values().next() {
-                return inner.clone();
+    let Some(Value::Object(d)) = o.get("data") else {
+        return data;
+    };
+    // One labeled object: keep the label, lift the child's fields. Same merge
+    // as the server's `flatten_task_sequence_data` for a single task — child
+    // keys win on collision, which is last-task-wins there too.
+    if d.len() == 1 {
+        if let Some(Value::Object(inner)) = d.values().next() {
+            let mut merged = d.clone();
+            for (k, v) in inner {
+                merged.insert(k.clone(), v.clone());
             }
+            return Value::Object(merged);
         }
     }
     data
@@ -4312,12 +4320,15 @@ fn path_satisfiable(summary: &serde_json::Value, path: &[String]) -> bool {
                 // not one: it is a reference container whose real payload lives
                 // in the result tier, so an absent key proves nothing about it.
                 //
-                // `is_reference_stub` was too strict here — it requires the
-                // object hold ONLY locators, so a container like
-                // `{_ref, extracted:{_truncated, …}}` slipped through and the
-                // step was handed a truncated sample. Any locator disqualifies
-                // the inference.
-                None => return !o.contains_key("_truncated") && !is_reference_stub(o),
+                // A check that requires the object hold ONLY locators (plus
+                // reference metadata) is too strict. A list step's summary is
+                // `{_ref, _uri, status, data:{…}}`: the label
+                // the next step binds (`offers`) is absent, the object is not a
+                // pure stub, and the shortcut used to report the path
+                // satisfiable. The fetch never ran and
+                // `{{ step.offers | default({}) }}` rendered `{}`
+                // (noetl/server#595). Any locator disqualifies the inference.
+                None => return !o.contains_key("_truncated") && !object_has_locator(o),
                 Some(v) => cur = v,
             },
             Value::Array(a) => {
@@ -4343,42 +4354,12 @@ fn path_satisfiable(summary: &serde_json::Value, path: &[String]) -> bool {
 /// True when `o` carries any externalized-result locator (`_ref` / `_store` /
 /// `_uri`) — i.e. its real payload lives in the result tier, not in this object.
 ///
-/// Broader than [`is_reference_stub`], which additionally requires the object
-/// hold *nothing but* locators. For deciding whether a summary can answer a
-/// question about the payload, the mere presence of a locator is what matters.
+/// The mere presence of a locator is what matters. A stricter "nothing but
+/// locators" check used to miss a summary that also carried structural keys
+/// (`{_ref, status, data:{…}}`), and an absent label such as `offers` was
+/// then treated as absent in the payload (noetl/server#595).
 fn object_has_locator(o: &serde_json::Map<String, serde_json::Value>) -> bool {
     o.contains_key("_ref") || o.contains_key("_store") || o.contains_key("_uri")
-}
-
-/// True when `o` is a bare externalized-result **reference stub** — an object
-/// carrying only the injected locator accessors (`_ref` / `_store` / `_uri`,
-/// plus a `data` that is itself just a locator), NOT a key-preserving
-/// `summarise_value`.
-///
-/// `path_satisfiable`'s "absent key ⇒ absent in full payload" shortcut assumes
-/// the summary keeps every object key (summarise collapses only *bulk*). A bare
-/// `_ref` stub breaks that assumption: the real payload lives in object store,
-/// so a key absent from the stub may well exist in the full result. Navigating
-/// into such a stub must therefore resolve (same reasoning as the `_truncated`
-/// carve-out) rather than read off the stub. A genuine summary (e.g.
-/// `{columns, rows:[…], _ref}`) has non-locator keys and is NOT a stub, so its
-/// behavior is unchanged.
-fn is_reference_stub(o: &serde_json::Map<String, serde_json::Value>) -> bool {
-    let has_locator = o.contains_key("_ref") || o.contains_key("_store") || o.contains_key("_uri");
-    if !has_locator {
-        return false;
-    }
-    o.iter().all(|(k, v)| match k.as_str() {
-        "_ref" | "_store" | "_uri" => true,
-        // Metadata ABOUT the reference, not payload content. `extracted` is the
-        // reference's own predicate block and is explicitly flagged
-        // `_truncated`; an object of `{_ref, extracted}` is still a reference
-        // container, NOT a key-preserving summary, so an absent key there says
-        // nothing about the real payload.
-        "extracted" | "_truncated" | "meta" | "ipc" | "kind" | "scope" => true,
-        "data" => v.as_object().is_some_and(is_reference_stub),
-        _ => false,
-    })
 }
 
 /// True if `v` contains anything the summary collapsed (an array — which keeps
@@ -4402,7 +4383,7 @@ fn contains_summary_bulk(v: &serde_json::Value) -> bool {
             // exactly like a `_truncated` marker is.
             //
             // #104 Phase C added the equivalent guard to the ABSENT-KEY branch
-            // of `path_satisfiable` (`!is_reference_stub(o)`) but not here, so it
+            // of `path_satisfiable` (`!object_has_locator(o)`) but not here, so it
             // only fired for attribute access (`{{ step.rows[0] }}`). A
             // whole-object bind (`{{ step }}`, `{{ step | default({}) }}`) takes
             // the empty-accessor path straight to this function, found no
@@ -4996,16 +4977,49 @@ mod tests {
 
     #[test]
     fn ref_and_scalar_access_does_not_force_resolution() {
-        // output_select's verify/lazy_load shape: scalar + `_ref` + a key absent
-        // from the summary.  None of these need the bulk.
+        // output_select's verify/lazy_load shape: a kept scalar and the locator
+        // accessors are answered from the summary. They do not need the bulk.
         let summary = serde_json::json!({
             "status": "success",
             "data": { "generate_data": { "count": 1000 } },
             "_ref": "noetl://execution/1/result/start/9",
             "_store": "kv",
         });
-        let tpl = r#"{"status":"{{ start.status }}","has":"{{ start._ref is defined }}","ref":"{{ start._ref }}","store":"{{ start._store }}","absent":"{{ start.count }}"}"#;
+        let tpl = r#"{"status":"{{ start.status }}","has":"{{ start._ref is defined }}","ref":"{{ start._ref }}","store":"{{ start._store }}"}"#;
         assert!(!step_needs_bulk_resolution(tpl, "start", Some(&summary)));
+
+        // noetl/server#595: an ABSENT key used to be treated as proof the key
+        // was missing from the payload, even on this locator-bearing summary
+        // (`"absent":"{{ start.count }}"` was in the template above and the
+        // assertion was `!step_needs_bulk_resolution`). That shortcut is only
+        // valid when the object has no locator. A locator means the bytes are
+        // in the result tier, so the absent key must resolve.
+        let absent = r#"{"absent":"{{ start.count }}"}"#;
+        assert!(step_needs_bulk_resolution(absent, "start", Some(&summary)));
+    }
+
+    #[test]
+    fn absent_offers_label_resolves_only_when_the_summary_has_a_locator() {
+        // noetl/server#595. The next step binds `{{ search.offers | default({}) }}`.
+        // On an externalised list step the flat summary carries the locator
+        // beside structural keys, and `offers` is not one of them. That must
+        // resolve. The same missing key on a small inline result (no locator)
+        // is still missing in the payload, and must not resolve.
+        let tpl = r#"{"offers":"{{ search.offers | default({}) }}"}"#;
+        let referenced = serde_json::json!({
+            "status": "success",
+            "data": { "content": { "_len": 400_000 } },
+            "_ref": "noetl://execution/1/result/search/9",
+            "_uri": "noetl://default/default/results/1/search/0/0/1",
+        });
+        assert!(step_needs_bulk_resolution(tpl, "search", Some(&referenced)));
+
+        let inline = serde_json::json!({
+            "status": "success",
+            "content": "short",
+            "data": { "content": "short" },
+        });
+        assert!(!step_needs_bulk_resolution(tpl, "search", Some(&inline)));
     }
 
     #[test]
@@ -5080,14 +5094,18 @@ mod tests {
         let tpl = r#"{"n":"{{ start.rows | length }}","deep":"{{ start.rows[1100][0] }}"}"#;
         assert!(step_needs_bulk_resolution(tpl, "start", Some(&stub)));
 
-        // The predicate itself: a bare stub is one; a key-preserving summary isn't.
-        assert!(is_reference_stub(stub.as_object().unwrap()));
+        // Any locator means the payload is elsewhere, including a summary that
+        // also kept structural keys. The old `is_reference_stub` predicate
+        // returned false for that second shape (it required ONLY locators),
+        // which is why an absent `offers` on `{_ref, status, data}` skipped
+        // the fetch (noetl/server#595).
+        assert!(object_has_locator(stub.as_object().unwrap()));
         let real_summary = serde_json::json!({
             "status": "success",
             "data": { "rows": [{ "id": 0 }] },
             "_ref": "noetl://x/y/z/1",
         });
-        assert!(!is_reference_stub(real_summary.as_object().unwrap()));
+        assert!(object_has_locator(real_summary.as_object().unwrap()));
 
         // Locator/predicate access on a stub stays satisfiable (no over-resolve).
         let pred = r#"{"has":"{{ start._ref is defined }}","r":"{{ start._ref }}"}"#;
@@ -5283,8 +5301,8 @@ mod tests {
         // Regression, prod 2026-09-15: `muno/playbooks/hotel-cards` binds the
         // child result WHOLE (`{{ search_hotels | default({}) }}`). That is an
         // EMPTY accessor path, so `path_satisfiable` skips the absent-key branch
-        // (which does check `is_reference_stub`) and falls straight to
-        // `contains_summary_bulk`. Before this fix that found no `_len` /
+        // and falls straight to `contains_summary_bulk`. Before this fix that
+        // found no `_len` /
         // `_truncated` / `_keys` / `_count` marker and reported the value
         // satisfiable, so the over-budget child result was never resolved and
         // the step silently saw a bare reference instead of 5 hotels.
@@ -5384,32 +5402,59 @@ mod tests {
     #[test]
     fn flatten_single_tool_result_unifies_resolve_shapes() {
         // OQ6 (#104 Phase C, B1): legacy resolve_ref (tool envelope) and
-        // resolve-by-URN (flat rowset) must normalize to the SAME shape so the
-        // fail-safe fallback + flag-off legacy bind identically to inline.
+        // resolve-by-URN (flat rowset) must expose the same navigable fields
+        // so the fail-safe fallback + flag-off legacy bind identically to inline.
+        //
+        // noetl/server#595: the old assertion expected the envelope to become
+        // *only* `{columns, rows}`, which is the bug. A one-item list step is
+        // the same shape (`data` holds one object). Inline, the server's
+        // `flatten_task_sequence_data` keeps that label and also lifts the
+        // child's fields. Dropping the label made `{{ step.offers |
+        // default({}) }}` render `{}` once the result was externalised.
+        // Externalised results must keep both paths: `{{ start.rows }}` and
+        // `{{ start.generate_rows.rows }}`.
         use serde_json::json;
-        let canonical = json!({ "columns": ["id"], "rows": [[0], [1]] });
+        let rowset = json!({ "columns": ["id"], "rows": [[0], [1]] });
 
-        // Legacy resolve_ref: full single-tool envelope → flattens to the rowset.
         let legacy = json!({
             "data": { "generate_rows": { "columns": ["id"], "rows": [[0], [1]] } },
             "status": "success", "exit_code": 0, "stderr": "", "stdout": "", "duration_ms": 1
         });
-        assert_eq!(flatten_single_tool_result(legacy), canonical);
+        let flat = flatten_single_tool_result(legacy);
+        assert_eq!(
+            flat["rows"], rowset["rows"],
+            "child fields stay lifted so {{{{ start.rows }}}} resolves"
+        );
+        assert_eq!(flat["columns"], rowset["columns"]);
+        assert_eq!(
+            flat["generate_rows"]["rows"], rowset["rows"],
+            "the single label is kept so {{{{ start.generate_rows.rows }}}} resolves"
+        );
+        // Envelope bookkeeping is not user data — same as the server, which
+        // flattens `data` only.
+        assert!(flat.get("exit_code").is_none());
+        assert!(flat.get("duration_ms").is_none());
+        assert!(flat.get("stderr").is_none());
 
         // resolve-by-URN: already the flat rowset (no `status`) → idempotent.
         assert_eq!(
             flatten_single_tool_result(json!({ "columns": ["id"], "rows": [[0], [1]] })),
-            canonical
+            rowset
         );
 
-        // After flat_with_data both expose `{{ start.rows }}` at step level.
-        let flat = flat_with_data(&flatten_single_tool_result(json!({
+        // After flat_with_data both expose `{{ start.rows }}` at step level,
+        // and the label is still there.
+        let with_data = flat_with_data(&flatten_single_tool_result(json!({
             "data": { "generate_rows": { "columns": ["id"], "rows": [[0], [1]] } },
             "status": "success"
         })));
         assert!(
-            flat.get("rows").is_some(),
+            with_data.get("rows").is_some(),
             "rows lifted so {{ start.rows }} resolves"
+        );
+        assert!(
+            with_data.get("generate_rows").is_some(),
+            "label kept so {{ start.generate_rows }} resolves"
         );
 
         // Multi-tool envelope is left unchanged (tool-keyed shape preserved).
@@ -5421,6 +5466,11 @@ mod tests {
         // A bare user-data payload (no `status`) passes through untouched.
         let bare = json!({ "anything": 1 });
         assert_eq!(flatten_single_tool_result(bare.clone()), bare);
+
+        // A single non-object value is not a labeled task result. Leave the
+        // envelope alone — small scalar results stay exactly as before.
+        let scalar = json!({ "data": { "echo": "hi" }, "status": "success" });
+        assert_eq!(flatten_single_tool_result(scalar.clone()), scalar);
     }
 
     // --- #104 R02b: stamp the logical URI on over-budget references ---
@@ -7696,6 +7746,207 @@ mod tests {
             bound.get("_truncated").is_none() && bound["data"].get("_truncated").is_none(),
             "a `_truncated` marker means a summary was served as the answer"
         );
+
+        handle.abort();
+    }
+
+    /// A `tool: [{offers: …}]` result, the shape a one-item list step stores.
+    /// `blob_len` is the repeated payload inside `data.offers.data.offers`,
+    /// which is the field both the labeled path and the lifted path must return.
+    fn offers_tool_context(blob_len: usize) -> serde_json::Value {
+        let blob = format!("offer-payload:{}:end", "o".repeat(blob_len));
+        serde_json::json!({
+            "status": "success",
+            "exit_code": 0,
+            "stderr": "",
+            "stdout": "",
+            "duration_ms": 1,
+            "data": {
+                "offers": {
+                    "content": "offers-content",
+                    "control_data": { "n": 1 },
+                    "data": { "offers": blob },
+                    "isError": false,
+                    "status": "success"
+                }
+            }
+        })
+    }
+
+    /// noetl/server#595. A one-item list step whose result crosses the inline
+    /// budget must stay reachable at the same paths as an inline one:
+    /// `search.offers` (the label) and `search.data.offers` (the lifted child).
+    ///
+    /// Sizes are the ones from the report: about 5 KB stays inline, about
+    /// 400 KB and 1.3 MB externalise. The flat binding for the large cases is
+    /// the summary that used to skip the fetch — a locator beside structural
+    /// keys, with `offers` absent at the top. A pure `{_ref, _uri}` stub
+    /// already resolved; this one did not. And after a fetch the old flatten
+    /// returned only the child, so the label was gone either way and
+    /// `{{ search.offers | default({}) }}` rendered `{}`.
+    #[tokio::test]
+    async fn externalised_list_step_keeps_offers_at_the_inline_paths() {
+        let _uri_resolve = EnvGuard::set("NOETL_RESULT_URI_RESOLVE", "true");
+        let _mint = EnvGuard::unset("NOETL_RESULT_MINT_AUTHORITATIVE");
+        let _stage = EnvGuard::set("NOETL_RESULT_PRODUCER_STAGE", "true");
+
+        let (base, handle, _objects) = start_mock_control_plane().await;
+        let client = ControlPlaneClient::new(&base);
+
+        // Under the inline budget the call.done context is the tool result.
+        // Flatten runs only on the resolve path, so a small result is unchanged.
+        {
+            let small = offers_tool_context(4 * 1024);
+            let serialised = serde_json::to_string(&small).expect("small serialises");
+            assert!(
+                serialised.len() <= inline_budget_bytes(),
+                "the small fixture must stay under the inline budget, got {} bytes",
+                serialised.len()
+            );
+            let cache = test_cache("wkr-test-list-step-small");
+            let emitted = build_call_done_result(
+                &small,
+                "COMPLETED",
+                595,
+                "search",
+                &std::collections::HashMap::new(),
+                cache.as_ref(),
+                &client,
+            )
+            .await
+            .expect("small call.done");
+            assert!(
+                emitted.get("reference").is_none(),
+                "a small result stays inline, got {emitted}"
+            );
+            assert_eq!(emitted["context"], small);
+        }
+
+        for (label, blob_len, lo, hi) in [
+            ("400kb", 400 * 1024, 350 * 1024, 500 * 1024),
+            ("1300kb", 1300 * 1024, 1200 * 1024, 1500 * 1024),
+        ] {
+            let context = offers_tool_context(blob_len);
+            let blob = context["data"]["offers"]["data"]["offers"]
+                .as_str()
+                .expect("blob")
+                .to_string();
+            let serialised = serde_json::to_string(&context).expect("serialise");
+            assert!(
+                serialised.len() > inline_budget_bytes(),
+                "{label} fixture must externalise, got {} bytes",
+                serialised.len()
+            );
+            assert!(
+                (lo..hi).contains(&serialised.len()),
+                "{label} serialised to {} bytes, expected {lo}..{hi}",
+                serialised.len()
+            );
+
+            let cache = test_cache(&format!("wkr-test-list-step-{label}"));
+            let emitted = build_call_done_result(
+                &context,
+                "COMPLETED",
+                595,
+                "search",
+                &std::collections::HashMap::new(),
+                cache.as_ref(),
+                &client,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label} call.done: {e}"));
+
+            let locator = &emitted["context"]["data"];
+            assert!(
+                locator["_ref"].is_string(),
+                "{label} must be externalised, got {emitted}"
+            );
+            assert!(locator["_uri"].is_string(), "{label} must carry _uri");
+
+            // Locator plus structural keys, and no top-level `offers`. This is
+            // the binding `!is_reference_stub` treated as key-preserving.
+            let summary = serde_json::json!({
+                "status": "success",
+                "data": { "content": { "_len": blob.len() } },
+                "_ref": locator["_ref"],
+                "_uri": locator["_uri"],
+            });
+            assert!(summary.get("offers").is_none());
+
+            let mut child_result = emitted.clone();
+            child_result
+                .as_object_mut()
+                .expect("emitted object")
+                .remove("reference");
+            let mut variables = std::collections::HashMap::new();
+            variables.insert("search".to_string(), summary);
+            variables.insert(
+                "steps".to_string(),
+                serde_json::json!({
+                    "search": {
+                        "status": "COMPLETED",
+                        "context": { "result": child_result },
+                    },
+                }),
+            );
+
+            let template_src = r#"{"offers":"{{ search.offers | default({}) }}","lifted":"{{ search.data.offers }}","nested":"{{ search.offers.data.offers }}"}"#;
+            resolve_context_references(&mut variables, template_src, &client).await;
+
+            let bound = variables.get("search").expect("binding present");
+            let inline_shape = flatten_single_tool_result(context);
+            assert_eq!(
+                bound["offers"]["content"],
+                serde_json::json!("offers-content"),
+                "{label}: search.offers.content"
+            );
+            assert_eq!(
+                bound["offers"]["status"],
+                serde_json::json!("success"),
+                "{label}: child status"
+            );
+            assert_eq!(
+                bound["offers"]["isError"],
+                serde_json::json!(false),
+                "{label}: isError"
+            );
+            assert_eq!(
+                bound["offers"]["control_data"]["n"],
+                serde_json::json!(1),
+                "{label}: control_data"
+            );
+            assert_eq!(
+                bound["offers"]
+                    .as_object()
+                    .expect("offers object")
+                    .keys()
+                    .collect::<Vec<_>>(),
+                inline_shape["offers"]
+                    .as_object()
+                    .expect("inline offers")
+                    .keys()
+                    .collect::<Vec<_>>(),
+                "{label}: search.offers keys must match the inline flatten"
+            );
+            let labeled = bound["offers"]["data"]["offers"].as_str().unwrap_or("");
+            let lifted = bound["data"]["offers"].as_str().unwrap_or("");
+            assert_eq!(labeled.len(), blob.len(), "{label}: labeled payload length");
+            assert_eq!(lifted.len(), blob.len(), "{label}: lifted payload length");
+            assert!(
+                labeled.starts_with("offer-payload:"),
+                "{label}: payload prefix"
+            );
+            assert!(labeled.ends_with(":end"), "{label}: payload tail survived");
+            assert_eq!(
+                labeled, lifted,
+                "{label}: labeled and lifted paths carry the same payload"
+            );
+            assert_ne!(
+                &bound["offers"],
+                &serde_json::json!({}),
+                "{label}: offers must not collapse to {{}}"
+            );
+        }
 
         handle.abort();
     }
