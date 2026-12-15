@@ -3984,48 +3984,62 @@ fn reference_locators(result: &serde_json::Value) -> Option<(String, Option<Stri
     find_locator(result, 0)
 }
 
-/// Normalize a resolved payload so a single-tool step binds like an inline one
-/// (#104 Phase C, OQ6 — B1; [noetl/server#595](https://github.com/noetl/server/issues/595)).
+/// Normalize a resolved tool-result envelope to the user-data shape an inline
+/// result already has (#104 Phase C, OQ6 — B1; noetl/server#595).
 ///
-/// `resolve_ref` / the JSON tier return the tool-result envelope
-/// `{data:{<label>:<result>}, status, exit_code, stderr, stdout, duration_ms}`.
-/// A one-item list step (`tool: [{offers: …}]`) stores exactly one label under
-/// `data`. Inline, the server's `flatten_task_sequence_data` **keeps that
-/// label** and also copies the child's fields up, so `{{ step.offers }}` and
-/// `{{ step.rows }}` both resolve. Do the same here. Returning only the child
-/// drops the label; once the result is externalised, `{{ step.offers |
-/// default({}) }}` renders `{}`.
+/// `resolve_ref` and the JSON tier return
+/// `{data:{<label>:<result>, …}, status, exit_code, stderr, stdout, duration_ms}`.
+/// Inline, the server's `flatten_task_sequence_data` runs on `data` only:
+/// every label stays, and when every value is an object each child's fields
+/// are copied up (child keys win on collision, last task wins). Envelope
+/// fields are not user data. Apply that rule to every envelope — one label,
+/// many labels, or a scalar label such as `{echo: "<string>"}`. Returning the
+/// envelope, or only the child, drops `{{ step.<label> }}` once the result is
+/// externalised, and `{{ step.offers | default({}) }}` renders `{}`.
 ///
-/// Left **unchanged** for: a payload that is already flat user-data (no
-/// `status` key — e.g. resolve-by-URN's `{columns, rows}`, so this is
-/// idempotent), a **multi-label** `data` map (every label was already kept),
-/// and a single value that is not an object.
+/// A payload with no `status` is already user data (resolve-by-URN's
+/// `{columns, rows}`, including a Feather decode). It passes through. Feather
+/// bytes are the tabular rowset only, so that path has no label to restore;
+/// `{{ step.rows }}` still matches the lifted JSON shape.
 fn flatten_single_tool_result(data: serde_json::Value) -> serde_json::Value {
     use serde_json::Value;
     let Value::Object(ref o) = data else {
         return data;
     };
-    // Only a tool-result envelope is a flatten candidate; a bare user-data
-    // payload (resolve-by-URN) has no `status` and passes through untouched.
+    // No `status`: already the flat user-data (resolve-by-URN / Feather).
     if !o.contains_key("status") {
         return data;
     }
-    let Some(Value::Object(d)) = o.get("data") else {
-        return data;
+    // Same cut as the server's `extract_user_data`: user data is `data`, not
+    // the tool envelope around it.
+    match o.get("data") {
+        Some(inner) => flatten_task_sequence_data(inner),
+        None => data,
+    }
+}
+
+/// The server's `flatten_task_sequence_data` (`orchestrate-core` `state.rs`).
+///
+/// A non-empty object whose values are all objects is a labeled task_sequence
+/// result: keep each label and copy the children's fields up. Anything else
+/// (a scalar label, a mixed map, a non-object) is returned unchanged.
+fn flatten_task_sequence_data(data: &serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    let Some(map) = data.as_object().filter(|m| !m.is_empty()) else {
+        return data.clone();
     };
-    // One labeled object: keep the label, lift the child's fields. Same merge
-    // as the server's `flatten_task_sequence_data` for a single task — child
-    // keys win on collision, which is last-task-wins there too.
-    if d.len() == 1 {
-        if let Some(Value::Object(inner)) = d.values().next() {
-            let mut merged = d.clone();
-            for (k, v) in inner {
+    if !map.values().all(Value::is_object) {
+        return data.clone();
+    }
+    let mut merged = map.clone();
+    for value in map.values() {
+        if let Value::Object(task_map) = value {
+            for (k, v) in task_map {
                 merged.insert(k.clone(), v.clone());
             }
-            return Value::Object(merged);
         }
     }
-    data
+    Value::Object(merged)
 }
 
 /// Splice resolved full `data` back into a step result where
@@ -5457,20 +5471,48 @@ mod tests {
             "label kept so {{ start.generate_rows }} resolves"
         );
 
-        // Multi-tool envelope is left unchanged (tool-keyed shape preserved).
+        // Two labels. The old assertion expected the envelope back, which is
+        // the same #595 miss with two items: `{{ step.tool_a }}` is undefined
+        // and `exit_code` leaks into user data. Inline keeps both labels and
+        // lifts each child's fields.
         let multi = json!({
-            "data": { "tool_a": { "x": 1 }, "tool_b": { "y": 2 } }, "status": "success"
+            "data": { "tool_a": { "x": 1 }, "tool_b": { "y": 2 } },
+            "status": "success",
+            "exit_code": 0,
         });
-        assert_eq!(flatten_single_tool_result(multi.clone()), multi);
+        let multi_flat = flatten_single_tool_result(multi);
+        assert_eq!(multi_flat["tool_a"]["x"], json!(1));
+        assert_eq!(multi_flat["tool_b"]["y"], json!(2));
+        assert_eq!(multi_flat["x"], json!(1), "tool_a's fields are lifted");
+        assert_eq!(multi_flat["y"], json!(2), "tool_b's fields are lifted");
+        assert!(
+            multi_flat.get("exit_code").is_none() && multi_flat.get("status").is_none(),
+            "envelope fields are not user data, got {multi_flat}"
+        );
 
         // A bare user-data payload (no `status`) passes through untouched.
+        // Feather decode is this shape: `{columns, rows}` and no label.
         let bare = json!({ "anything": 1 });
         assert_eq!(flatten_single_tool_result(bare.clone()), bare);
 
-        // A single non-object value is not a labeled task result. Leave the
-        // envelope alone — small scalar results stay exactly as before.
-        let scalar = json!({ "data": { "echo": "hi" }, "status": "success" });
-        assert_eq!(flatten_single_tool_result(scalar.clone()), scalar);
+        // A scalar label is user data too. Returning the envelope left
+        // `{{ step.echo }}` undefined and leaked `exit_code`.
+        let scalar = json!({
+            "data": { "echo": "hi" },
+            "status": "success",
+            "exit_code": 0,
+        });
+        assert_eq!(flatten_single_tool_result(scalar), json!({ "echo": "hi" }));
+
+        // Child key wins when it collides with the label, matching
+        // `flatten_task_sequence_data` (last task's keys overwrite).
+        let collision = json!({
+            "status": "success",
+            "data": { "offers": { "offers": "child-field", "status": "ok" } },
+        });
+        let collided = flatten_single_tool_result(collision);
+        assert_eq!(collided["offers"], json!("child-field"));
+        assert_eq!(collided["status"], json!("ok"));
     }
 
     // --- #104 R02b: stamp the logical URI on over-budget references ---
@@ -7777,13 +7819,12 @@ mod tests {
     /// budget must stay reachable at the same paths as an inline one:
     /// `search.offers` (the label) and `search.data.offers` (the lifted child).
     ///
-    /// Sizes are the ones from the report: about 5 KB stays inline, about
-    /// 400 KB and 1.3 MB externalise. The flat binding for the large cases is
-    /// the summary that used to skip the fetch — a locator beside structural
-    /// keys, with `offers` absent at the top. A pure `{_ref, _uri}` stub
-    /// already resolved; this one did not. And after a fetch the old flatten
-    /// returned only the child, so the label was gone either way and
-    /// `{{ search.offers | default({}) }}` rendered `{}`.
+    /// Sizes are the ones from the report: about 5 KB stays inline and is
+    /// rendered through the same flatten an inline consumer uses; about
+    /// 400 KB and 1.3 MB externalise. The flat binding is the emitted
+    /// `reference.extracted` plus the locators, and `reference` stays on the
+    /// steps entry. `search.offers` and `search.data.offers` are resolved
+    /// separately so one path cannot fetch on behalf of the other.
     #[tokio::test]
     async fn externalised_list_step_keeps_offers_at_the_inline_paths() {
         let _uri_resolve = EnvGuard::set("NOETL_RESULT_URI_RESOLVE", "true");
@@ -7793,10 +7834,16 @@ mod tests {
         let (base, handle, _objects) = start_mock_control_plane().await;
         let client = ControlPlaneClient::new(&base);
 
-        // Under the inline budget the call.done context is the tool result.
-        // Flatten runs only on the resolve path, so a small result is unchanged.
+        // Under the inline budget the call.done context IS the tool result, so
+        // there is no reference to resolve. The next step still renders the
+        // flattened user data (the server's `flatten_task_sequence_data` on
+        // `context.data`). Check that shape, not only what was stored.
         {
             let small = offers_tool_context(4 * 1024);
+            let blob = small["data"]["offers"]["data"]["offers"]
+                .as_str()
+                .expect("blob")
+                .to_string();
             let serialised = serde_json::to_string(&small).expect("small serialises");
             assert!(
                 serialised.len() <= inline_budget_bytes(),
@@ -7820,6 +7867,18 @@ mod tests {
                 "a small result stays inline, got {emitted}"
             );
             assert_eq!(emitted["context"], small);
+            let rendered = flatten_single_tool_result(emitted["context"].clone());
+            assert_eq!(
+                rendered["offers"]["data"]["offers"].as_str(),
+                Some(blob.as_str()),
+                "inline {{ search.offers }} renders the child"
+            );
+            assert_eq!(
+                rendered["data"]["offers"].as_str(),
+                Some(blob.as_str()),
+                "inline {{ search.data.offers }} renders the lifted field"
+            );
+            assert!(rendered.get("exit_code").is_none());
         }
 
         for (label, blob_len, lo, hi) in [
@@ -7844,7 +7903,7 @@ mod tests {
             );
 
             let cache = test_cache(&format!("wkr-test-list-step-{label}"));
-            let emitted = build_call_done_result(
+            let mut emitted = build_call_done_result(
                 &context,
                 "COMPLETED",
                 595,
@@ -7856,96 +7915,115 @@ mod tests {
             .await
             .unwrap_or_else(|e| panic!("{label} call.done: {e}"));
 
+            // Production stamps `reference.uri` after `build_call_done_result`.
+            stamp_logical_uri(
+                &mut emitted,
+                595,
+                "search",
+                &std::collections::HashMap::new(),
+            );
             let locator = &emitted["context"]["data"];
             assert!(
                 locator["_ref"].is_string(),
                 "{label} must be externalised, got {emitted}"
             );
             assert!(locator["_uri"].is_string(), "{label} must carry _uri");
-
-            // Locator plus structural keys, and no top-level `offers`. This is
-            // the binding `!is_reference_stub` treated as key-preserving.
-            let summary = serde_json::json!({
-                "status": "success",
-                "data": { "content": { "_len": blob.len() } },
-                "_ref": locator["_ref"],
-                "_uri": locator["_uri"],
-            });
-            assert!(summary.get("offers").is_none());
-
-            let mut child_result = emitted.clone();
-            child_result
-                .as_object_mut()
-                .expect("emitted object")
-                .remove("reference");
-            let mut variables = std::collections::HashMap::new();
-            variables.insert("search".to_string(), summary);
-            variables.insert(
-                "steps".to_string(),
-                serde_json::json!({
-                    "search": {
-                        "status": "COMPLETED",
-                        "context": { "result": child_result },
-                    },
-                }),
-            );
-
-            let template_src = r#"{"offers":"{{ search.offers | default({}) }}","lifted":"{{ search.data.offers }}","nested":"{{ search.offers.data.offers }}"}"#;
-            resolve_context_references(&mut variables, template_src, &client).await;
-
-            let bound = variables.get("search").expect("binding present");
-            let inline_shape = flatten_single_tool_result(context);
-            assert_eq!(
-                bound["offers"]["content"],
-                serde_json::json!("offers-content"),
-                "{label}: search.offers.content"
-            );
-            assert_eq!(
-                bound["offers"]["status"],
-                serde_json::json!("success"),
-                "{label}: child status"
-            );
-            assert_eq!(
-                bound["offers"]["isError"],
-                serde_json::json!(false),
-                "{label}: isError"
-            );
-            assert_eq!(
-                bound["offers"]["control_data"]["n"],
-                serde_json::json!(1),
-                "{label}: control_data"
-            );
-            assert_eq!(
-                bound["offers"]
-                    .as_object()
-                    .expect("offers object")
-                    .keys()
-                    .collect::<Vec<_>>(),
-                inline_shape["offers"]
-                    .as_object()
-                    .expect("inline offers")
-                    .keys()
-                    .collect::<Vec<_>>(),
-                "{label}: search.offers keys must match the inline flatten"
-            );
-            let labeled = bound["offers"]["data"]["offers"].as_str().unwrap_or("");
-            let lifted = bound["data"]["offers"].as_str().unwrap_or("");
-            assert_eq!(labeled.len(), blob.len(), "{label}: labeled payload length");
-            assert_eq!(lifted.len(), blob.len(), "{label}: lifted payload length");
             assert!(
-                labeled.starts_with("offer-payload:"),
-                "{label}: payload prefix"
+                emitted["reference"]["uri"].is_string(),
+                "{label}: reference.uri is stamped in production"
             );
-            assert!(labeled.ends_with(":end"), "{label}: payload tail survived");
-            assert_eq!(
-                labeled, lifted,
-                "{label}: labeled and lifted paths carry the same payload"
+
+            // The flat binding is `reference.extracted` plus the locators, not
+            // a hand-built stand-in. Extracted is the envelope summary: the
+            // label sits under `data` and the bulk string is a `_len` marker.
+            let mut summary = emitted["reference"]["extracted"].clone();
+            assert!(
+                summary.get("offers").is_none(),
+                "{label}: extracted must not already be the flattened user data"
             );
-            assert_ne!(
-                &bound["offers"],
-                &serde_json::json!({}),
-                "{label}: offers must not collapse to {{}}"
+            assert_eq!(summary["data"]["offers"]["content"], "offers-content");
+            assert!(
+                summary["data"]["offers"]["data"]["offers"]
+                    .get("_len")
+                    .is_some(),
+                "{label}: the bulk string must be summarised, got {}",
+                summary["data"]["offers"]["data"]["offers"]
             );
+            if let Some(obj) = summary.as_object_mut() {
+                for key in ["_ref", "_uri"] {
+                    if let Some(v) = locator.get(key) {
+                        obj.insert(key.to_string(), v.clone());
+                    }
+                }
+            }
+
+            // Keep `reference` on the steps entry. Dropping it hid the
+            // production locator shape this path has to read.
+            let steps = serde_json::json!({
+                "search": {
+                    "status": "COMPLETED",
+                    "context": { "result": emitted },
+                },
+            });
+            let inline_shape = flatten_single_tool_result(context);
+
+            // One path per resolve. A template that names both hides a path
+            // the summary can already answer, because any unsatisfiable path
+            // fetches the payload for the whole step.
+            for template_src in [
+                r#"{"offers":"{{ search.offers | default({}) }}"}"#,
+                r#"{"lifted":"{{ search.data.offers }}"}"#,
+            ] {
+                let mut variables = std::collections::HashMap::new();
+                variables.insert("search".to_string(), summary.clone());
+                variables.insert("steps".to_string(), steps.clone());
+                resolve_context_references(&mut variables, template_src, &client).await;
+                let bound = variables.get("search").expect("binding present");
+                assert_eq!(
+                    bound["offers"]["content"],
+                    serde_json::json!("offers-content"),
+                    "{label} {template_src}: search.offers.content"
+                );
+                assert_eq!(
+                    bound["offers"]["isError"],
+                    serde_json::json!(false),
+                    "{label} {template_src}: isError"
+                );
+                assert_eq!(
+                    bound["offers"]
+                        .as_object()
+                        .expect("offers object")
+                        .keys()
+                        .collect::<Vec<_>>(),
+                    inline_shape["offers"]
+                        .as_object()
+                        .expect("inline offers")
+                        .keys()
+                        .collect::<Vec<_>>(),
+                    "{label} {template_src}: search.offers keys"
+                );
+                let labeled = bound["offers"]["data"]["offers"].as_str().unwrap_or("");
+                let lifted = bound["data"]["offers"].as_str().unwrap_or("");
+                assert_eq!(
+                    labeled.len(),
+                    blob.len(),
+                    "{label} {template_src}: labeled payload length"
+                );
+                assert_eq!(
+                    lifted.len(),
+                    blob.len(),
+                    "{label} {template_src}: lifted payload length"
+                );
+                assert!(
+                    labeled.starts_with("offer-payload:") && labeled.ends_with(":end"),
+                    "{label} {template_src}: payload was truncated or replaced"
+                );
+                assert_eq!(labeled, lifted, "{label} {template_src}: paths diverge");
+                assert!(
+                    bound.get("exit_code").is_none(),
+                    "{label} {template_src}: envelope exit_code leaked"
+                );
+            }
         }
 
         handle.abort();
