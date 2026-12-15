@@ -233,11 +233,10 @@ async fn try_resolve(
     let feather_key = coords.physical_key(&placement, &date, "feather");
     match client.object_get(&feather_key).await {
         Ok(Some((bytes, _ct))) => {
-            // Feather stores the tabular rowset only. `decide_tier` pulls
-            // `{columns, rows}` out of a `data.<label>` envelope, so the label
-            // is not in these bytes and this decode cannot grow it back.
-            // `{{ step.rows }}` matches the lifted JSON shape; `{{ step.<label> }}`
-            // is answered by the JSON tier, which still has the envelope.
+            // Feather stores the tabular rowset only. `decide_tier` writes
+            // either Feather or JSON, never both, and the Feather bytes are
+            // `{columns, rows}` with the `data.<label>` wrapper removed. A
+            // result that landed in this tier does not expose the label.
             return decode_feather_to_rows_json(&bytes)
                 .map(|v| (v, "resolved_feather"))
                 .map_err(|_| "fallback_decode");
