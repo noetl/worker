@@ -4385,18 +4385,23 @@ fn parse_accessor_chain(bytes: &[u8], mut pos: usize) -> Vec<String> {
     path
 }
 
-/// A located tool envelope: `status`, a `data` object, and a locator.
+/// A located tool envelope: a locator, a `data` object, and either `status`
+/// or a budget `_truncated` marker.
 ///
-/// Its `data` is the label map. After flatten, child fields are lifted onto
-/// `data`, so a path such as `data.offers` or `data.executed` can be absent
-/// here and present on the inline binding.
+/// `summarise_value` walks `serde_json::Map`, a `BTreeMap` (this crate does
+/// not enable serde_json `preserve_order`; `indexmap` in the lockfile belongs
+/// to other crates). `data` sorts before `status`, so a wide `data` spends
+/// the extract budget and the summary keeps `_truncated` instead of `status`.
+/// Its `data` is still the label map. After flatten, child fields are lifted
+/// onto `data`, so `data.offers` or `data.executed` can be absent here and
+/// present on the inline binding.
 fn locator_envelope(summary: &serde_json::Value) -> bool {
     let Some(o) = summary.as_object() else {
         return false;
     };
     object_has_locator(o)
-        && o.contains_key("status")
         && o.get("data").is_some_and(|d| d.is_object())
+        && (o.contains_key("status") || o.contains_key("_truncated"))
 }
 
 /// Is `path` resolvable off the bounded summary without the full payload?
@@ -4434,17 +4439,18 @@ fn path_satisfiable(summary: &serde_json::Value, path: &[String]) -> bool {
                 // `{{ step.offers | default({}) }}` rendered `{}`
                 // (noetl/server#595). Any locator disqualifies the inference.
                 //
-                // A path under `data` on a located envelope is the same class.
-                // The summary's `data` is the label map, so `data.offers` and
-                // `data.executed` miss, look satisfiable, and render `{}`.
-                // Those keys exist after flatten. A key the summary does hold
-                // (`data.<label>.status`) still takes the `Some` branch and
-                // does not fetch.
+                // A direct miss on the label map of a located envelope is the
+                // same class. The summary's `data` is that map, so
+                // `data.offers` and `data.executed` miss, look satisfiable,
+                // and render `{}`. Those keys exist after flatten. A key the
+                // summary does hold (`data.<label>.status`) still takes the
+                // `Some` branch. A deeper miss (`data.<label>.nope`) is absent
+                // in the payload too, unless that object is itself truncated.
                 None => {
                     if o.contains_key("_truncated") || object_has_locator(o) {
                         return false;
                     }
-                    if envelope && i >= 1 && path.first().is_some_and(|s| s == "data") {
+                    if envelope && i == 1 && path.first().is_some_and(|s| s == "data") {
                         return false;
                     }
                     return true;
@@ -5902,6 +5908,12 @@ mod tests {
             "step",
             Some(&inline),
         ));
+        // A deeper miss on a complete child is absent in the payload.
+        assert!(!step_needs_bulk_resolution(
+            r#"{"ok":"{{ step.data.init_action.nope }}"}"#,
+            "step",
+            Some(&summary),
+        ));
 
         let fetched = serde_json::json!({
             "status": "success",
@@ -5916,6 +5928,81 @@ mod tests {
         });
         let bound = bound_after_fetch(&summary, fetched);
         assert_eq!(bound["data"]["executed"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn wide_single_label_summary_still_fetches_the_lifted_field() {
+        use serde_json::json;
+
+        // `data` sorts before `status` (`serde_json::Map` is a BTreeMap).
+        // One label, and the budget runs out inside that child, so the label
+        // map has no `_truncated` and the root summary has `_truncated` but
+        // no `status`. `data.executed` is not a key of the label map.
+        let mut child_data = serde_json::Map::new();
+        child_data.insert("executed".to_string(), json!(true));
+        for i in 0..40 {
+            child_data.insert(format!("pad{i:02}"), json!("y".repeat(200)));
+        }
+        let payload = json!({
+            "data": {
+                "init_action": {
+                    "data": child_data,
+                    "message": "Start step executed with action type",
+                    "status": "success"
+                }
+            },
+            "duration_ms": 3,
+            "exit_code": 0,
+            "status": "success",
+            "stderr": "",
+            "stdout": "short",
+        });
+        let mut summary = build_extracted(&payload);
+        assert!(
+            summary.get("status").is_none(),
+            "wide data must drop status, got {summary}"
+        );
+        assert_eq!(summary["_truncated"], json!(true));
+        assert!(
+            summary["data"].get("_truncated").is_none(),
+            "a single label spends the budget inside the child, so the label map is not truncated: {}",
+            summary["data"]
+        );
+        assert!(summary["data"].get("executed").is_none());
+        assert_eq!(
+            summary["data"]["init_action"]["data"]["executed"],
+            json!(true),
+            "the nested field the summary did keep must stay answerable"
+        );
+        if let Some(obj) = summary.as_object_mut() {
+            obj.insert(
+                "_ref".to_string(),
+                json!("noetl://execution/1/result/start/9"),
+            );
+            obj.insert(
+                "_uri".to_string(),
+                json!("noetl://default/default/results/1/start/0/0/1"),
+            );
+        }
+        assert!(
+            step_needs_bulk_resolution(
+                r#"{"ok":"{{ step.data.executed }}"}"#,
+                "step",
+                Some(&summary),
+            ),
+            "a lifted path must fetch when status was truncated off the summary"
+        );
+        assert!(
+            !step_needs_bulk_resolution(
+                r#"{"ok":"{{ step.data.init_action.data.executed }}"}"#,
+                "step",
+                Some(&summary),
+            ),
+            "a field the summary still holds must not fetch"
+        );
+        let bound = bound_after_fetch(&summary, payload);
+        assert_eq!(bound["data"]["executed"], json!(true));
+        assert_eq!(bound["init_action"]["data"]["executed"], json!(true));
     }
 
     // --- #104 R02b: stamp the logical URI on over-budget references ---
