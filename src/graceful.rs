@@ -134,7 +134,8 @@
 //! [`WriterShutdown::push_sealable`] (late, because the KV store is constructed
 //! after the shutdown is built). Since the L0 active-part recovery in the same
 //! issue an unsealed KV part is also *replayed* on the next open rather than
-//! destroyed, so the crash path no longer loses sessions/requests either.
+//! destroyed, so the crash path no longer loses sessions, requests, or ingress
+//! dedupe markers either.
 
 use anyhow::Result;
 use std::future::Future;
@@ -326,8 +327,9 @@ pub trait Sealable: Send + Sync + 'static {
 ///
 /// The KV face was the last unsealed engine on the events host: the coordinator
 /// held its `KvStore` privately with no flush, so a host could seal its feed
-/// writers on SIGTERM and still leave sessions and request state sitting in an
-/// unsealed part. `KvCoordinator::flush_and_wait` now exposes it.
+/// writers on SIGTERM and still leave sessions, request state, and ingress
+/// dedupe markers sitting in an unsealed part. `KvCoordinator::flush_and_wait`
+/// now exposes it.
 ///
 /// Since the L0 active-part recovery in the same issue an unsealed KV part is
 /// *replayed* on the next open rather than destroyed, so this is no longer the

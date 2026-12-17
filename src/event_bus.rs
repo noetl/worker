@@ -28,7 +28,7 @@
 //! | group claims | `NOETL_EVENT_BUS_CLAIM_BIND` (9104) | the three materializers |
 //! | SSE | `NOETL_EVENT_BUS_SSE_BIND` (9105) | the gateway's live SPA feed |
 //! | `/metrics` | `NOETL_EVENT_BUS_METRICS_BIND` (9106) | per-group lag + resume facts |
-//! | KV | `NOETL_EVENT_BUS_KV_BIND` (9107) | the gateway's session + request stores |
+//! | KV | `NOETL_EVENT_BUS_KV_BIND` (9107) | the gateway's session, request, and ingress-dedupe stores |
 //! | WAL fan-out | `NOETL_EVENT_BUS_WAL_BIND` (9108) | the off-server state builder's WAL replay |
 //!
 //! The command bus's 9100/9101/9102 are untouched, as is every type it uses.
@@ -112,9 +112,14 @@ pub const ALL_EVENTS_FILTER: &str = "events.>";
 /// per-ack persist. Bounds the replay window if the pod dies between acks.
 const DEFAULT_CURSOR_PERSIST_SECS: u64 = 5;
 
-/// The logical KV buckets the gateway uses — the two NATS KV buckets this face
-/// replaces. Named so the sweeper knows what to reclaim.
-pub const KV_BUCKETS: [&str; 2] = ["sessions", "requests"];
+/// The logical KV buckets the gateway uses on this face.
+///
+/// `sessions` and `requests` are the two NATS KV buckets this face replaced.
+/// `ingress_dedupe` holds the gateway's opt-in Stripe event-id dedupe markers
+/// (noetl/gateway#73). The sweeper reclaims only the buckets named here: the
+/// read path already hides a lapsed key, but a bucket missing from this list
+/// is never physically deleted and the log grows without bound.
+pub const KV_BUCKETS: [&str; 3] = ["sessions", "requests", "ingress_dedupe"];
 
 /// How often lapsed KV entries are reclaimed. Generous, because it is a space
 /// concern only: an expired key is already invisible to readers.
@@ -216,7 +221,8 @@ pub struct EventBusConfig {
     /// would make SPA clients compete for events, which is exactly wrong.
     pub sse_bind: Option<SocketAddr>,
     /// `NOETL_EVENT_BUS_KV_BIND` — the networked KV face that replaces the two
-    /// NATS KV buckets (`sessions`, `requests`).  Its own D4 engine in its own
+    /// NATS KV buckets (`sessions`, `requests`) and stores the gateway's
+    /// `ingress_dedupe` markers (noetl/gateway#73).  Its own D4 engine in its own
     /// directory: KV is a random-access fold, the events log is an append-only
     /// stream, and putting session churn in front of the event log's fsync would
     /// repeat the coupling the separate events engine exists to avoid.
@@ -524,11 +530,12 @@ pub async fn spawn_event_writer_host(
     tokio::spawn(watch_cursor_errors(coordinator.clone()));
 
     // The networked KV face — the NATS-KV replacement for the gateway's
-    // `sessions` + `requests` buckets (noetl/ai-meta#214, #215).  Its own D4
-    // engine in its own directory: KV is a random-access fold while the events
-    // log is an append-only stream, and putting session churn in front of the
-    // events log's fsync would repeat exactly the coupling the separate events
-    // engine exists to avoid.
+    // `sessions` + `requests` buckets (noetl/ai-meta#214, #215) and the
+    // `ingress_dedupe` bucket its Stripe event-id dedupe writes
+    // (noetl/gateway#73).  Its own D4 engine in its own directory: KV is a
+    // random-access fold while the events log is an append-only stream, and
+    // putting session churn in front of the events log's fsync would repeat
+    // exactly the coupling the separate events engine exists to avoid.
     if let Some(addr) = config.wal_bind {
         let listener = TcpListener::bind(addr).await?;
         // The most fragile face of the lot: `ehdb_feed::serve` handshakes inside
@@ -550,10 +557,11 @@ pub async fn spawn_event_writer_host(
         let kv_substrate: Arc<dyn DurableSubstrate> = Arc::new(LocalFsSubstrate::new(&kv_dir)?);
         let store = ehdb_l0::KvStore::open(ehdb_l0::KvStore::config(&kv_dir), kv_substrate)?;
         // noetl/ai-meta#209 — the KV face is the THIRD L0 engine in this pod and
-        // the last one without startup visibility. It holds sessions and request
-        // state, so an unsealed part it replays after an unclean exit is exactly
-        // the "sessions survived a crash" question an operator will ask, and
-        // until now nothing answered it either way.
+        // the last one without startup visibility. It holds sessions, request
+        // state, and ingress dedupe markers, so an unsealed part it replays
+        // after an unclean exit is exactly the "sessions survived a crash"
+        // question an operator will ask, and until now nothing answered it
+        // either way.
         tracing::info!(
             dir = %kv_dir.display(),
             recovered_active_records = store.engine().metrics().snapshot().recovered_active_records,
@@ -1105,6 +1113,101 @@ mod tests {
             tip, empty_tip,
             "a drained feed and an empty feed must not read the same"
         );
+    }
+
+    /// noetl/gateway#73 writes Stripe event-id dedupe markers into the EHDB KV
+    /// bucket `ingress_dedupe`. The host sweeper (`KvCoordinator::spawn_sweeper`)
+    /// reclaims only [`KV_BUCKETS`], one `sweep_expired` per bucket per tick.
+    /// An expired key is already invisible to `get`; this test checks the
+    /// physical reclaim the list exists for.
+    #[tokio::test]
+    async fn ingress_dedupe_expired_entries_are_swept() {
+        // Runtime membership, not a const assert: the sweeper walks this list
+        // by value, and a bucket missing from it is never reclaimed.
+        for name in ["sessions", "requests", "ingress_dedupe"] {
+            assert!(
+                KV_BUCKETS.contains(&name),
+                "KV_BUCKETS is missing {name}; the host sweeper will not reclaim it \
+                 (noetl/gateway#73)"
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ehdb-kv-dedupe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let substrate: Arc<dyn DurableSubstrate> = Arc::new(LocalFsSubstrate::new(&dir).unwrap());
+        let store = ehdb_l0::KvStore::open(ehdb_l0::KvStore::config(&dir), substrate).unwrap();
+        let kv = Arc::new(ehdb_feed::KvCoordinator::new(store));
+
+        // 1 ms TTL: past it, get hides the key but the record stays until swept.
+        // Written even when the name is absent from KV_BUCKETS, so the
+        // post-condition below fails if the host pass never visits it.
+        kv.put("ingress_dedupe", "expired", "marker".into(), 1)
+            .await
+            .unwrap();
+        for bucket in KV_BUCKETS {
+            kv.put(bucket, "expired", "marker".into(), 1).await.unwrap();
+        }
+        kv.put("ingress_dedupe", "live", "done:exec".into(), 0)
+            .await
+            .unwrap();
+        // A bucket the host does not name must keep its expired record.
+        kv.put("not_swept", "expired", "stay".into(), 1)
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        for bucket in KV_BUCKETS {
+            assert_eq!(
+                kv.get(bucket, "expired").await.unwrap(),
+                None,
+                "{bucket}: an expired key must be invisible before any sweep"
+            );
+        }
+
+        // One pass of the loop `spawn_sweeper` runs after each `KV_SWEEP`.
+        let mut removed = 0usize;
+        for bucket in KV_BUCKETS {
+            removed += kv.sweep_expired(bucket).await.unwrap();
+        }
+        assert_eq!(
+            removed,
+            KV_BUCKETS.len(),
+            "every listed bucket, including ingress_dedupe, must be reclaimed"
+        );
+        for bucket in KV_BUCKETS {
+            assert_eq!(
+                kv.sweep_expired(bucket).await.unwrap(),
+                0,
+                "{bucket} still held an expired record after the sweeper pass"
+            );
+        }
+        assert_eq!(
+            kv.sweep_expired("ingress_dedupe").await.unwrap(),
+            0,
+            "ingress_dedupe still held an expired marker: it is not in the \
+             list spawn_sweeper walks (noetl/gateway#73)"
+        );
+        assert_eq!(
+            kv.get("ingress_dedupe", "live").await.unwrap(),
+            Some("done:exec".into()),
+            "a live dedupe marker must survive the sweep"
+        );
+        assert_eq!(
+            kv.sweep_expired("not_swept").await.unwrap(),
+            1,
+            "a bucket absent from KV_BUCKETS is not reclaimed by the host sweeper"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
