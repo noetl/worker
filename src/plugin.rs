@@ -14,7 +14,7 @@
 //! 1. **Load + compile** a module (WAT or wasm bytes) and cache it by
 //!    `(path, version, digest)` — the catalog identity.
 //! 2. **Capability-based imports** — a plug-in may import only the host functions
-//!    the [`WasmPluginHost`]'s `Linker` registers. An ungranted import fails
+//!    the [`WasmPluginHost`](crate::plugin::WasmPluginHost)'s `Linker` registers. An ungranted import fails
 //!    instantiation, so the capability ring is enforced by construction, not by a
 //!    runtime check we could forget.
 //! 3. **Invoke** the module's `run` export, observing both its return value and
@@ -408,12 +408,27 @@ pub struct PluginOutcome {
 /// A catalog fetch failed. Split so a retry policy can tell a transport blip
 /// or a 429/5xx from a permanent 4xx or a malformed success (noetl/worker#420).
 /// A catalog 404 is [`PluginError::NotLoaded`], not a source error.
+///
+/// [`Status`](Self::Status) keeps the HTTP status the catalog returned.
+/// [`HttpPluginSource::resolve`](crate::plugin::PluginSource::resolve), the
+/// `kind: wasm` dispatch path, produces it for every non-success other than
+/// 404. [`HttpPluginSource::fetch`](crate::plugin::PluginSource::fetch) is not
+/// called by that path. Its 409 digest-mismatch arm is the same variant, and
+/// command dispatch does not reach it. The wasm retry map treats 429 and
+/// codes 500 through 599 as retryable HTTP failures. Every other status,
+/// including 408, is configuration and is not retried. 501 and 505 are not
+/// special-cased; they are retryable because they are in 500–599.
+/// `retry_on_status` is not applied to this error. See [`crate::executor`].
 #[derive(Debug, thiserror::Error)]
 pub enum PluginSourceError {
     /// Connect, reset, or a body read that never produced a final status.
     #[error("{0}")]
     Transport(String),
     /// The catalog answered with an HTTP status other than 404.
+    ///
+    /// `status` is the code from the response (`as_u16()`). 408, 501, and 505
+    /// are stored as themselves. The wasm classifier, not this variant, decides
+    /// which of those codes are retryable. See [`crate::executor`].
     #[error("HTTP {status}: {detail}")]
     Status { status: u16, detail: String },
     /// A 2xx response the host cannot use, such as a missing ETag digest.

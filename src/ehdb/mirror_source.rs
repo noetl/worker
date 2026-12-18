@@ -95,8 +95,8 @@ impl MirrorSource {
 
     /// Resolve the mirror source for one tier's own variable.
     ///
-    /// [`StoreTier::EventLog`] reads [`MIRROR_SOURCE_ENV`],
-    /// [`StoreTier::Projection`] reads [`PROJECTION_MIRROR_SOURCE_ENV`]. The
+    /// [`super::store_tier::StoreTier::EventLog`] reads [`MIRROR_SOURCE_ENV`],
+    /// [`super::store_tier::StoreTier::Projection`] reads [`PROJECTION_MIRROR_SOURCE_ENV`]. The
     /// match is exhaustive rather than a fallback, so a tier added without a
     /// variable fails the build instead of silently inheriting the event log's.
     pub fn for_tier(env: &EnvMap, tier: super::store_tier::StoreTier) -> Self {

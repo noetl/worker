@@ -43,7 +43,7 @@
 //! TTL wearing a different name, and it fails in the same direction — the
 //! window in which it is stale is exactly the window in which the tier lies.
 //!
-//! Belief now lives in its own flag, [`VERIFIED_REACHABLE`], which **only a
+//! Belief now lives in its own flag, `VERIFIED_REACHABLE`, which **only a
 //! real successful operation sets** and **any transport failure clears**. The
 //! deadline keeps its one honest job: suppressing repeat *attempts* while an
 //! outage is known to be in progress ([`is_cached_down`]). Window expiry

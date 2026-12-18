@@ -26,7 +26,7 @@
 //! `% shard_count`. The server crate is a binary (not a library) so the
 //! function is duplicated rather than imported; [`twox_hash`] is already
 //! in the dependency tree. The unit test
-//! [`tests::shard_for_matches_server_pinned_vectors`] pins the same
+//! `tests::shard_for_matches_server_pinned_vectors` pins the same
 //! `(execution_id, shard_count) → shard` vectors the server's own test
 //! pins, so the two implementations can never silently drift. Because the
 //! hash is stable across replicas, every stateful worker configured with
@@ -61,7 +61,7 @@ const SHARD_HASH_SEED: u64 = 0;
 /// The synthetic step name the server assigns to the control-plane drive
 /// command (`system/orchestrate` wasm dispatch). Mirrors
 /// `crate::executor::command::ORCHESTRATE_STEP_NAME`; the drift guard is
-/// [`tests::drive_step_name_matches_executor`]. Affinity steering fires
+/// `tests::drive_step_name_matches_executor`. Affinity steering fires
 /// **only** for commands carrying this step — stateless tool commands
 /// (http / postgres / …) run immediately with zero added latency.
 pub const DRIVE_STEP_NAME: &str = "__orchestrate__";

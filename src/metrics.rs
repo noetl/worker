@@ -2294,7 +2294,7 @@ pub fn record_result_store_put_error() {
 
 /// Record one skipped `call.done` emit driven by
 /// `ToolResult.pending_callback = Some(true)`.  Called from
-/// [`crate::executor::command`] on the success path after the tool
+/// `crate::executor::command` on the success path after the tool
 /// returns.  The `tool_kind` label is the executor's tool kind
 /// string (today only `"container"` sets `pending_callback`, but
 /// future tools that dispatch long-running external work — e.g. a

@@ -16,7 +16,7 @@
 //! - **Consume** (`ehdb` mode): the command source claims via the **network**
 //!   `claim_next`/`ack`/`nack` against its shard's coordinator — a shared,
 //!   competing consumer across replicas (NOT a local in-process group), so each
-//!   command goes to exactly one worker. Reuses the shared [`claim_outcome`] path.
+//!   command goes to exactly one worker. Reuses the shared `claim_outcome` path.
 //!
 //! Consuming uses **two** claim connections: one for the blocking `claim_next`
 //! pull (`&mut self` in `next`), one behind a mutex for `ack`/`nack` (`&self`),

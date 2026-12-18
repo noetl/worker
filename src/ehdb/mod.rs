@@ -60,7 +60,7 @@
 //! read-back sees exactly the window's executions — no cross-window accumulation
 //! ⇒ no false key-divergence — and parity-checks the EHDB engine's fold against an
 //! **independent worker-side fold** of the same window
-//! ([`projection::fold_window_authoritative`]).  Bounded + stateless (store
+//! (`projection::fold_window_authoritative`).  Bounded + stateless (store
 //! opened, used, removed per window); runs on a blocking thread so the sync engine
 //! I/O never stalls the drain reactor; best-effort + isolated.  Cross-window
 //! persistence / replay is proven separately by `ehdb-selfcheck`'s primary-serve
