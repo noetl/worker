@@ -10,7 +10,7 @@
 //!   subject. Unsetting its input silently put system-pool workers on
 //!   `commands.shared.>`, where they claimed nothing and every execution stalled
 //!   with no error (noetl/ai-meta#218).
-//! - [`claim_outcome`] was always shared by both sources — its own doc said so.
+//! - `claim_outcome` was always shared by both sources — its own doc said so.
 //!   Only *how the notification is obtained* ever differed between transports.
 //!
 //! Nothing here talks to NATS; the filter subject is just a dotted string.

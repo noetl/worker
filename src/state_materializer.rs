@@ -63,7 +63,7 @@ use crate::state_locator::{ShardSeal, StateCoordinates};
 
 /// Durable consumer the state materializer drains — distinct from the event
 /// materializer's `noetl_materializer` and the result materializer's
-/// `noetl_result_materializer`. Self-ensured at startup (see [`ensure_consumer`])
+/// `noetl_result_materializer`. Self-ensured at startup (see `ensure_consumer`)
 /// so Phase 2 is a worker-only change with no server release: an idle consumer
 /// (flag default-off) just sits at the stream tail and costs nothing.
 pub const STATE_MATERIALIZER_CONSUMER: &str = "noetl_state_materializer";
@@ -178,7 +178,7 @@ pub struct StateMaterializerConfig {
     pub max_open: usize,
     pub open_ttl: Duration,
     /// Minimum interval between open-shard rewrites per execution (write-amplification
-    /// throttle — see [`DEFAULT_OPEN_MIN_INTERVAL_SECS`]).
+    /// throttle — see `DEFAULT_OPEN_MIN_INTERVAL_SECS`).
     pub open_min_interval: Duration,
     pub cell: CellSeed,
 }

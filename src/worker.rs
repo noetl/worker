@@ -333,7 +333,7 @@ impl Worker {
     ///
     /// `main` calls this on SIGTERM and then keeps awaiting [`Worker::run`],
     /// which returns once the in-flight commands are done or
-    /// [`drain_budget`] runs out. Before this, `main` dropped `run()` on the
+    /// `drain_budget` runs out. Before this, `main` dropped `run()` on the
     /// signal and returned: the runtime went down with every command task in
     /// it — mid LLM call — and the heartbeat with them, so a KEDA scale-in
     /// after a burst killed live turns and left them to the orphan guardrail.

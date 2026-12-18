@@ -15,7 +15,7 @@
 //!
 //! It reuses the Phase-1 [`SourceClient`](noetl_tools::tools::source::SourceClient)
 //! `poll` in a loop (`build_source` factory) and the Phase-2 header-directive
-//! engine ([`DirectiveSpec`](noetl_tools::tools::source::DirectiveSpec)) to
+//! engine ([`DirectiveSpec`]) to
 //! resolve per-message redirect / pool / idempotency / content / W3C-trace
 //! directives before dispatch.
 //!

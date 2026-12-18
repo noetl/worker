@@ -4,7 +4,7 @@
 //!
 //! The durable segment store grows without bound unless consumed sealed segments
 //! are reclaimed (the runbook §C residual-risk R1 / D11 gap). The engine ships
-//! the reclamation ([`SharedTierEventLog::reclaim_shard`], off by default); this
+//! the reclamation (`SharedTierEventLog::reclaim_shard`, off by default); this
 //! module invokes it **periodically** so an operator who opts in gets a
 //! self-bounding store with no manual step.
 //!

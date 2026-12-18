@@ -494,10 +494,10 @@ impl ControlPlaneClient {
     /// (Secrets Wallet Phase 5c, server endpoint Phase 5b).
     ///
     /// Calls `GET /api/credentials/{alias}/sealed?worker_id=<worker_id>`,
-    /// receives a [`SealedEnvelope`] addressed to this worker's
-    /// [`worker_public_key_b64`], unseals it with the long-lived
+    /// receives a `SealedEnvelope` addressed to this worker's
+    /// `worker_public_key_b64`, unseals it with the long-lived
     /// [`StaticSecret`], and returns the same [`Credential`] shape
-    /// [`get_credential`] returns — so the auth-alias resolver can stay
+    /// `get_credential` returns — so the auth-alias resolver can stay
     /// shape-stable across the plaintext / sealed paths.
     ///
     /// **Zeroization.** The intermediate plaintext `Vec<u8>` is wiped with
@@ -933,7 +933,7 @@ impl ControlPlaneClient {
     }
 
     /// Emit an event with retry: `max_retries` for any failure, and on top of
-    /// that up to [`server_outage_budget`] while the server looks like it is
+    /// that up to `server_outage_budget` while the server looks like it is
     /// restarting. Every attempt sends the same `event_id`.
     pub async fn emit_event_with_retry(
         &self,

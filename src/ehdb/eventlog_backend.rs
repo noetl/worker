@@ -4,9 +4,9 @@
 //! Slices 1-3 built the production-durable substrate under the event-log tier
 //! in `ehdb-reference`:
 //!
-//! * **slice 1** — [`DurableEventLogDriver`]: segmented, CRC-framed, fsync'd
+//! * **slice 1** — `DurableEventLogDriver`: segmented, CRC-framed, fsync'd
 //!   append files with an offset index and crash-recovery replay.
-//! * **slice 2** — [`AffinityRoutedEventLog`]: execution-affinity single-writer
+//! * **slice 2** — `AffinityRoutedEventLog`: execution-affinity single-writer
 //!   routing over per-shard durable stores (owner appends; non-owner refused /
 //!   cold-loads read-only). The ownership hash is byte-identical to the worker's
 //!   own [`crate::sharding::shard_for`].
@@ -515,7 +515,7 @@ fn segment_max_bytes(env: &EnvMap) -> u64 {
 
 /// Construct the full durable stack: [`SharedTierEventLog`] = shared-tier
 /// (slice 3) over affinity single-writer routing (slice 2) over per-shard
-/// [`DurableEventLogDriver`] segment stores (slice 1), pinned to this replica's
+/// `DurableEventLogDriver` segment stores (slice 1), pinned to this replica's
 /// [`ownership_from_env`] and pointed at [`DurablePaths`], with the segment
 /// rollover threshold from [`SEGMENT_MAX_BYTES_ENV`].
 pub fn build_durable_stack(
@@ -654,10 +654,10 @@ pub fn owned_shards(env: &EnvMap) -> Vec<u32> {
 
 /// Run one segment-GC pass over every shard this replica owns — the periodic
 /// reclaim the worker's GC task invokes (and the `ehdb-selfcheck` GC verb drives
-/// once). For each owned shard it acquires the per-shard [`shard_lock`] (so it
+/// once). For each owned shard it acquires the per-shard `shard_lock` (so it
 /// never interleaves with a durable append on that shard), builds the durable
 /// stack (per-op, stateless — matching the append path), and calls
-/// [`SharedTierEventLog::reclaim_shard`], which reclaims local **and** shared
+/// `SharedTierEventLog::reclaim_shard`, which reclaims local **and** shared
 /// segments watermark-first. Returns one outcome per owned shard actually served
 /// (a shard the replica doesn't own is skipped; a `RoutedAway` never happens
 /// since we only iterate owned shards).

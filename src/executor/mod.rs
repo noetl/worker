@@ -2,7 +2,7 @@
 //!
 //! With the default `wasm-plugin` feature, `kind: wasm` HTTP retry
 //! (`retry_on`, the status-code list, backoff, and the retry budget) is
-//! specified below. The same text is `docs/wasm-retry.md`.
+//! specified below. The same text is kept in `docs/wasm-retry.md`.
 
 #![doc = include_str!("../../docs/wasm-retry.md")]
 

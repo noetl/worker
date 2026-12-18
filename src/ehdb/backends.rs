@@ -13,7 +13,7 @@
 //! runtime dispatch uses ([`eventlog::EventLogMode`],
 //! [`projection::ProjectionMode`], [`kv::KvMode`], [`object::ObjectMode`],
 //! [`vector::VectorMode`]), and the umbrella facts come from
-//! [`contract::contract_from_env`] / [`contract::enabled_from_env`].  So the
+//! [`super::contract::contract_from_env`] / [`super::contract::enabled_from_env`].  So the
 //! consolidated view can never drift from what the tiers actually do — a
 //! deployment that sets no `NOETL_EHDB_*` env resolves every tier to its current
 //! default (external incumbent, `off`), and an enabled `primary` tier resolves

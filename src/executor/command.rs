@@ -343,7 +343,7 @@ impl CommandExecutor {
     /// then carries these values so playbook keychain aliases like
     /// `result_fetch.bearer_token: NOETL_FLIGHT_BEARER_TOKEN`
     /// resolve via `ctx.get_secret(alias)`.  See
-    /// [`load_keychain_env_allowlist`] for the env-var contract.
+    /// `load_keychain_env_allowlist` for the env-var contract.
     ///
     /// `NOETL_INTERNAL_API_TOKEN`, when the allow-list names it, is
     /// copied from `client` (the token startup scrubbed out of the
@@ -2818,14 +2818,18 @@ impl CommandExecutor {
     ///
     /// `retry_on` filters [`noetl_tools::error::ToolError`] categories. It does
     /// not list HTTP status codes. `retry_on_status` (default 429, 502, 503,
-    /// 504) applies only to an `Ok` result whose `data.status_code` is in that
-    /// list. Catalog statuses are classified by
+    /// 504) applies only to a non-success `Ok` result whose `data.status_code`
+    /// is in that list. Catalog statuses are classified by
     /// [`wasm_plugin_error_to_tool_error`] first: 429 and 500–599 become
     /// `Http`, and every other catalog status, including 408, becomes
     /// `Configuration`. 501 and 505 are retried under the default filter
     /// because they sit in `500..600`, not because they are named. Wasm `Ok`
     /// results never set `status_code`, so `retry_on_status` does not select
-    /// them. The operator contract is `docs/wasm-retry.md`.
+    /// them. A missing `plugin`, a `plugin.path` that is not a string, or a
+    /// `plugin.version` that is missing, not an integer, or out of `u32`
+    /// range is [`noetl_tools::error::ToolError::Configuration`] from
+    /// [`wasm_config_to_ref`] before the guest loads, and is not retried.
+    /// The operator contract is on [`crate::executor`].
     ///
     /// # Capability writes are not repeated
     ///
@@ -3752,14 +3756,18 @@ fn wasm_retry_policy_for_engine(
 ///   are classified before `Invoke`, so `Invoke` is the guest's own trap.
 /// - host setup (`Host`, including `set_fuel`) → `Configuration`
 /// - compile, instantiate, missing export → `Configuration`
+/// - invalid plug-in config from [`wasm_config_to_ref`] (missing `plugin`,
+///   `plugin.path` not a string, `plugin.version` missing, not an integer, or
+///   out of `u32` range) → `Configuration`, returned from
+///   [`CommandExecutor::dispatch_wasm`] before this function runs
 /// - wall-clock guardrail (`Timeout`) → `Script`, unless `retry_on` lists
 ///   `timeout`, in which case it is `ExecutionFailed` and the engine policy
 ///   rewrites that token (see [`wasm_retry_policy_for_engine`]). The text
 ///   keeps the plugin path and the limit in milliseconds. The catalog client
 ///   timeout is `Io`, not this variant.
 ///
-/// Operator-facing defaults, backoff, budget, and method rules:
-/// `docs/wasm-retry.md`.
+/// Operator-facing defaults, backoff, budget, and method rules are on
+/// [`crate::executor`].
 #[cfg(feature = "wasm-plugin")]
 fn wasm_plugin_error_to_tool_error(
     path: &str,

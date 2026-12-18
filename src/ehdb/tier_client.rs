@@ -115,7 +115,7 @@ impl TierClientConfig {
         )
     }
 
-    /// Resolve from an explicit [`EnvMap`] rather than the live process env.
+    /// Resolve from an explicit [`crate::ehdb::EnvMap`] rather than the live process env.
     ///
     /// Same parse, same refusals — [`Self::from_env`] is this function over a
     /// snapshot. It exists because the request paths already hold an `EnvMap`
@@ -209,7 +209,7 @@ impl TierClient {
         TierClientConfig::from_env().map(Self::new)
     }
 
-    /// Build from an explicit [`EnvMap`]. See [`TierClientConfig::from_map`].
+    /// Build from an explicit [`crate::ehdb::EnvMap`]. See [`TierClientConfig::from_map`].
     pub fn from_map(env: &super::EnvMap) -> Option<Self> {
         TierClientConfig::from_map(env).map(Self::new)
     }

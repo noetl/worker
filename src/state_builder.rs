@@ -36,7 +36,7 @@
 //! Wiring this builder into the off-server drive — so the drive obtains its state
 //! from here instead of the server building it in-process — is the staged drive
 //! cutover (behind `NOETL_STATE_BUILDER=offserver`). The live WAL drain loop
-//! ([`spawn`]) runs in **shadow / observation mode** under
+//! (`spawn`) runs in **shadow / observation mode** under
 //! `NOETL_STATE_BUILDER_SHADOW` (default off): it proves on the running cluster
 //! that the builder reads the WAL with zero `noetl.event` scans and that the
 //! chain-walk + pool-side cache (hit / incremental tail-advance / cold-rebuild)
@@ -139,7 +139,7 @@ const SLIM_EVENT_KEYS: &[&str] = &[
     "attempt",
 ];
 
-/// Project a `noetl_events` envelope down to [`SLIM_EVENT_KEYS`] — the lossless
+/// Project a `noetl_events` envelope down to `SLIM_EVENT_KEYS` — the lossless
 /// slim-chain transform (noetl/ai-meta#166 §4.1).  A non-object payload (never
 /// expected for a chainable event) passes through unchanged.
 pub fn slim_event_payload(payload: &serde_json::Value) -> serde_json::Value {
@@ -167,7 +167,7 @@ pub fn slim_event_payload(payload: &serde_json::Value) -> serde_json::Value {
 /// ([`crate::state_reader`]), however, sees ONLY this stored payload, so the link
 /// must ride *inside* it or the reconstructed chain has no edges to walk.
 /// `apply` strips `prev_event_id` back out when it stores `raw` (it is not in
-/// [`SLIM_EVENT_KEYS`]), so the stored raw remains byte-identical to the
+/// `SLIM_EVENT_KEYS`), so the stored raw remains byte-identical to the
 /// WAL-replay path — the shard reconstructs the identical chain AND the identical
 /// spine.
 pub fn shard_chain_payload(payload: &serde_json::Value) -> serde_json::Value {
@@ -418,7 +418,7 @@ impl ExecutionChain {
     /// input a `from_events` build (server-side or wasm) consumes, walked from the
     /// max-id head. `None` under the same incompleteness conditions as
     /// [`Self::chain_walk`].  The authoritative drive instead serves
-    /// [`Self::cached_spine_events`] (the spine [`Self::advance_to`] just built
+    /// `cached_spine_events` (the spine [`Self::advance_to`] just built
     /// from `expected_head`) so the served order matches the cache.
     pub fn ordered_events(&self) -> Option<Vec<serde_json::Value>> {
         let ids = self.chain_walk()?;
@@ -634,8 +634,8 @@ impl EvictionPolicy {
 /// context — but only as a **write-behind cache**: it must be **sunk to the
 /// customer's system of record** and only then **evicted**. This gate enforces
 /// that invariant on the cache's eviction paths: an execution marked
-/// [`Self::mark`] (holds un-sunk business context) is **never evicted** until
-/// [`Self::confirm`] records that its context was sunk — at which point it
+/// `mark` (holds un-sunk business context) is **never evicted** until
+/// `confirm` records that its context was sunk — at which point it
 /// becomes evictable (and [`WalEventIndex::confirm_sunk`] drops it, so cached
 /// context is never warehoused indefinitely).
 ///
@@ -1232,7 +1232,7 @@ impl SharedWalIndex {
     }
 
     /// A handle to the append signal the drain pulses after each non-empty
-    /// apply.  Callers register interest with [`Notify::notified`] *before*
+    /// apply.  Callers register interest with [`tokio::sync::Notify::notified`] *before*
     /// checking the index (the enable-before-check pattern) so an append landing
     /// between the check and the await can't be lost.
     pub fn appended(&self) -> std::sync::Arc<tokio::sync::Notify> {
@@ -1860,7 +1860,7 @@ fn note_drain_down(down_since: &mut Option<Instant>, grace: Duration) {
 /// #119 hazard is a cursor outliving its index; a cursor held in memory beside
 /// the index it describes cannot. So after a dropped feed the drain resubscribes
 /// from its last applied record, and trusts that only after the writer
-/// redelivers that exact record ([`resume_plan`] / [`overlap_matches`]). If the
+/// redelivers that exact record (`resume_plan` / `overlap_matches`). If the
 /// writer's log no longer holds it — a regressed or rewritten log — the drain
 /// falls back to a full replay from 0. Re-applying a record is idempotent (the
 /// index keys on `event_id`), so the one-record overlap is never double-counted.

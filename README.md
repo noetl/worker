@@ -60,7 +60,8 @@ idle-stream WAL drain (see noetl/ai-meta#130).
 With the default `wasm-plugin` feature, a `retry:` block on a `kind: wasm`
 step is applied by `dispatch_wasm_with_retry`
 (`noetl_tools::retry::execute_with_retry` from pinned `noetl-tools` 6.4.2).
-No `retry:` block runs the step once. The full contract — every default,
+No `retry:` block runs the step once. `retry: null` does too: `ToolConfig.retry`
+is `Option`, and JSON null deserializes as `None`. The full contract — every default,
 `retry_on` category, backoff and budget rule, HTTP method rule, and the
 current classification of 408, 501, and 505 — is
 [docs/wasm-retry.md](docs/wasm-retry.md). That page is also the rustdoc for
@@ -84,7 +85,7 @@ Catalog HTTP classification (`500..600` is 500 through 599 inclusive):
 | --- | --- | --- |
 | transport, including the 120s client timeout | `Io` | retried |
 | 429, or 500–599 (includes 500, 501, 502, 503, 504, 505) | `Http` | retried |
-| any other HTTP status, including **408** and 409 | `Configuration` | not retried |
+| any other HTTP status on the `resolve` GET, including **408** | `Configuration` | not retried |
 | 404 (`NotLoaded`), 2xx with no ETag | `Configuration` | not retried |
 
 408, 501, and 505 are not named in the classifier or in the default status

@@ -51,7 +51,7 @@ pub fn enabled() -> bool {
 ///   ([`crate::result_materializer`]).
 /// - **Read side** (consume): resolve-by-URN is the **primary** path —
 ///   `mint_authoritative()` enables it even if `NOETL_RESULT_URI_RESOLVE` is
-///   unset ([`resolve_context_references`](crate::executor::command)). A tier
+///   unset (`resolve_context_references` in `crate::executor::command`). A tier
 ///   miss / parse failure still falls back fail-safe to the dual-written
 ///   `result_store` (rollback safety), recorded on
 ///   `noetl_worker_result_mint_authoritative_total{path}`.

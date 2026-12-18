@@ -11,7 +11,7 @@
 //! # Scope
 //!
 //! `append` / `read_execution` / `scan`, over the tiers in
-//! [`StoreTier`][super::store_tier::StoreTier] — **event-log and projection**
+//! [`StoreTier`] — **event-log and projection**
 //! ([ai-meta#265](https://github.com/noetl/ai-meta/issues/265) A1). KV, object
 //! and vector still have no store here; they gain one in the same change set
 //! that gives them a `StoreTier` variant, not before.

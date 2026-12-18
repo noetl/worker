@@ -813,7 +813,7 @@ pub struct ServiceAppendAck {
     ///
     /// `None` only when the writer predates the field (a rollout skew — the pool
     /// and the writer run the same image in a coherent deployment).  Absent means
-    /// the strong check cannot run, not that it failed; see [`Self::parity`].
+    /// the strong check cannot run, not that it failed; see `parity`.
     pub log_record_count: Option<u64>,
     /// True when the store ACKNOWLEDGED an existing record rather than writing a
     /// new one (noetl/ai-meta#313).
@@ -947,7 +947,7 @@ pub struct ServiceAppendServe {
 ///   append that produced `reply` is itself that operation, so this is the
 ///   post-append verdict rather than a cached poll.
 /// * **parity held** — the remote store's own reply, per
-///   [`ServiceAppendAck::parity`].
+///   `ServiceAppendAck::parity`.
 ///
 /// **Demotion never fails the caller and never serves partial data.**  The
 /// server's own write to `noetl.event` has already happened by the time it
