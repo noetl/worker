@@ -408,12 +408,24 @@ pub struct PluginOutcome {
 /// A catalog fetch failed. Split so a retry policy can tell a transport blip
 /// or a 429/5xx from a permanent 4xx or a malformed success (noetl/worker#420).
 /// A catalog 404 is [`PluginError::NotLoaded`], not a source error.
+///
+/// [`Status`](Self::Status) keeps the HTTP status the catalog returned.
+/// `HttpPluginSource` produces it for every non-success other than 404
+/// (`fetch` also uses it for 409). The wasm retry map treats 429 and codes
+/// 500 through 599 as retryable HTTP failures. Every other status, including
+/// 408, is configuration and is not retried. 501 and 505 are not special-cased;
+/// they are retryable because they are in 500–599. `retry_on_status` is not
+/// applied to this error. See `docs/wasm-retry.md`.
 #[derive(Debug, thiserror::Error)]
 pub enum PluginSourceError {
     /// Connect, reset, or a body read that never produced a final status.
     #[error("{0}")]
     Transport(String),
     /// The catalog answered with an HTTP status other than 404.
+    ///
+    /// `status` is the code from the response (`as_u16()`). 408, 501, and 505
+    /// are stored as themselves. The wasm classifier, not this variant, decides
+    /// which of those codes are retryable. See `docs/wasm-retry.md`.
     #[error("HTTP {status}: {detail}")]
     Status { status: u16, detail: String },
     /// A 2xx response the host cannot use, such as a missing ETag digest.

@@ -9,6 +9,9 @@
 //! - Control plane HTTP client for command fetching and event emission
 //! - Command executor with tool dispatch
 //! - Case/when/then evaluation
+//!
+//! `kind: wasm` retry (`retry_on`, the status-code list, backoff, and the
+//! retry budget) is documented on [`executor`].
 
 pub mod autosink;
 pub mod client;
