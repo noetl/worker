@@ -6522,6 +6522,16 @@ mod tests {
         fail_times: u32,
         fault: ScriptedFault,
         module: Vec<u8>,
+        /// When set, resolve `n` returns `steps[n - 1]`. A missing step is success.
+        sequence: Option<Vec<ScriptedStep>>,
+    }
+
+    /// One catalog outcome in a [`ScriptedPluginSource`] sequence.
+    #[cfg(feature = "wasm-plugin")]
+    enum ScriptedStep {
+        Transport,
+        Status(u16),
+        Ok,
     }
 
     #[cfg(feature = "wasm-plugin")]
@@ -6537,6 +6547,21 @@ mod tests {
                 fail_times,
                 fault,
                 module: module.as_bytes().to_vec(),
+                sequence: None,
+            }
+        }
+
+        fn sequenced(
+            catalog_fetches: Arc<std::sync::atomic::AtomicU32>,
+            steps: Vec<ScriptedStep>,
+            module: &str,
+        ) -> Self {
+            Self {
+                catalog_fetches,
+                fail_times: 0,
+                fault: ScriptedFault::Transport,
+                module: module.as_bytes().to_vec(),
+                sequence: Some(steps),
             }
         }
     }
@@ -6562,6 +6587,22 @@ mod tests {
             use crate::plugin::{PluginError, PluginSourceError};
             use std::sync::atomic::Ordering;
             let n = self.catalog_fetches.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(sequence) = &self.sequence {
+                return match sequence.get((n - 1) as usize) {
+                    Some(ScriptedStep::Transport) => Err(PluginError::Source(
+                        PluginSourceError::Transport(format!("connection reset ({n})")),
+                    )),
+                    Some(ScriptedStep::Status(status)) => {
+                        Err(PluginError::Source(PluginSourceError::Status {
+                            status: *status,
+                            detail: format!("catalog status {status} ({n})"),
+                        }))
+                    }
+                    Some(ScriptedStep::Ok) | None => {
+                        Ok(("sha-scripted".to_string(), self.module.clone()))
+                    }
+                };
+            }
             if n <= self.fail_times {
                 return Err(match self.fault {
                     ScriptedFault::Transport => PluginError::Source(PluginSourceError::Transport(
@@ -6625,7 +6666,34 @@ mod tests {
         Result<noetl_tools::result::ToolResult, noetl_tools::error::ToolError>,
         u64,
     ) {
-        let executor = test_executor(server);
+        run_wasm_source(retry, source, limits, server).await
+    }
+
+    #[cfg(feature = "wasm-plugin")]
+    async fn run_wasm_source(
+        retry: Option<serde_json::Value>,
+        source: impl crate::plugin::PluginSource + 'static,
+        limits: crate::plugin::PluginLimits,
+        server: &str,
+    ) -> (
+        Result<noetl_tools::result::ToolResult, noetl_tools::error::ToolError>,
+        u64,
+    ) {
+        static NEXT_CACHE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let cache_ns = format!(
+            "wkr-test-wasm-retry-{}",
+            NEXT_CACHE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let executor = CommandExecutor::new(
+            ControlPlaneClient::new(server),
+            "worker-test".to_string(),
+            server.to_string(),
+            Arc::new(SnowflakeGen::with_node_and_epoch(1, 0)),
+            test_cache(&cache_ns),
+            crate::state_builder::BuilderMode::Off,
+            crate::state_builder::SharedWalIndex::new(crate::state_builder::WalEventIndex::new()),
+            "nats://localhost:4222".to_string(),
+        );
         let dispatcher = crate::plugin::WasmDispatcher::with_limits(Box::new(source), limits)
             .expect("wasm dispatcher");
         *executor.wasm_dispatcher.lock().await = dispatcher;
@@ -6652,6 +6720,22 @@ mod tests {
   (func (export "alloc") (param i32) (result i32) (i32.const 1024))
   (func (export "run") (param i32 i32) (result i64)
     unreachable))
+"#;
+
+    /// Calls `result_put` and then spins until the wall-clock guardrail fires.
+    /// The buffered intent must be dropped on every timed-out attempt.
+    #[cfg(feature = "wasm-plugin")]
+    const WASM_PUT_THEN_SPIN_WAT: &str = r#"
+(module
+  (import "noetl" "result_put" (func $result_put (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 16) "step/out")
+  (data (i32.const 32) "{\"ok\":1}")
+  (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "run") (param i32 i32) (result i64)
+    (drop (call $result_put (i32.const 16) (i32.const 8) (i32.const 32) (i32.const 8)))
+    (loop $forever (br $forever))
+    (i64.const 0)))
 "#;
 
     /// Calls `result_put` and then traps. The intent must be dropped.
@@ -7057,6 +7141,421 @@ mod tests {
             1,
             "the one successful run flushed once"
         );
+    }
+
+    /// A retryable catalog fault, then a permanent 4xx, then a success that
+    /// must never be fetched. The loop stops on the non-retryable status.
+    #[cfg(feature = "wasm-plugin")]
+    #[tokio::test(start_paused = true)]
+    async fn wasm_step_stops_on_non_retryable_after_a_retryable_failure() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let fetches = Arc::new(AtomicU32::new(0));
+        let (result, guest) = run_wasm_source(
+            Some(serde_json::json!({
+                "max_retries": 5,
+                "backoff": "fixed",
+                "initial_delay_ms": 50
+            })),
+            ScriptedPluginSource::sequenced(
+                fetches.clone(),
+                vec![
+                    ScriptedStep::Transport,
+                    ScriptedStep::Status(403),
+                    ScriptedStep::Ok,
+                ],
+                crate::plugin::ECHO_PLUGIN_WAT,
+            ),
+            unlimited_limits(),
+            "http://127.0.0.1:9",
+        )
+        .await;
+        let err = result.expect_err("the 403 after the transport retry is terminal");
+        assert!(
+            matches!(err, noetl_tools::error::ToolError::Configuration(_)),
+            "403 must be Configuration, got {err}"
+        );
+        assert!(err.to_string().contains("403"), "{err}");
+        assert_eq!(guest, 0, "a terminal catalog status never starts the guest");
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            2,
+            "transport then 403; the queued success is not a third attempt"
+        );
+    }
+
+    /// The retry budget stops further catalog attempts. With both budget env
+    /// vars unset the default is 60s. Three 20s fixed delays fit; the fourth
+    /// does not. The loop therefore makes 4 attempts and spends 60s of paused
+    /// backoff, short of `max_retries: 10`.
+    #[cfg(feature = "wasm-plugin")]
+    #[tokio::test(start_paused = true)]
+    async fn wasm_step_stops_when_the_retry_budget_is_exhausted() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+
+        assert!(
+            std::env::var_os(noetl_tools::retry::RETRY_BUDGET_MS_ENV).is_none(),
+            "this test assumes {} is unset so the default 60s budget applies",
+            noetl_tools::retry::RETRY_BUDGET_MS_ENV
+        );
+        assert!(
+            std::env::var_os(noetl_tools::retry::RETRY_MAX_TOTAL_MS_ENV).is_none(),
+            "this test assumes {} is unset so the default 60s budget applies",
+            noetl_tools::retry::RETRY_MAX_TOTAL_MS_ENV
+        );
+        assert_eq!(noetl_tools::retry::DEFAULT_RETRY_BUDGET_MS, 60_000);
+
+        let fetches = Arc::new(AtomicU32::new(0));
+        let started = tokio::time::Instant::now();
+        let (result, guest) = run_scripted_wasm(
+            Some(serde_json::json!({
+                "max_retries": 10,
+                "backoff": "fixed",
+                "initial_delay_ms": 20_000,
+                "max_delay_ms": 20_000
+            })),
+            ScriptedPluginSource::new(
+                fetches.clone(),
+                32,
+                ScriptedFault::Transport,
+                crate::plugin::ECHO_PLUGIN_WAT,
+            ),
+            unlimited_limits(),
+            "http://127.0.0.1:9",
+        )
+        .await;
+        let err = result.expect_err("every catalog fetch is a transport failure");
+        assert!(
+            matches!(err, noetl_tools::error::ToolError::Io(_)),
+            "transport must be Io, got {err}"
+        );
+        assert_eq!(guest, 0, "the guest is not started");
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            4,
+            "default 60s budget with 20s delays allows 4 attempts"
+        );
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(60),
+            "three 20s backoffs land on the 60s budget"
+        );
+    }
+
+    /// A guest that buffers `result_put` and then hits the wall-clock limit
+    /// is retried when `retry_on` lists `timeout`. Each timed-out attempt
+    /// drops the buffered intent, so the result store sees no PUT.
+    #[cfg(feature = "wasm-plugin")]
+    #[tokio::test]
+    async fn wasm_put_then_timeout_drops_the_buffered_put_on_retry() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+
+        let limits = crate::plugin::PluginLimits {
+            fuel: None,
+            timeout: Some(Duration::from_millis(50)),
+            max_memory_bytes: None,
+        };
+        let fetches = Arc::new(AtomicU32::new(0));
+        let (server, puts) = spawn_counting_result_store(AxumStatus::OK).await;
+        let (result, guest) = run_scripted_wasm(
+            Some(serde_json::json!({
+                "max_attempts": 2,
+                "retry_on": ["timeout"],
+                "initial_delay_ms": 0
+            })),
+            ScriptedPluginSource::new(fetches, 0, ScriptedFault::Transport, WASM_PUT_THEN_SPIN_WAT),
+            limits,
+            &server,
+        )
+        .await;
+        let err = result.expect_err("the opted-in wall-clock trip still fails");
+        assert!(
+            matches!(err, noetl_tools::error::ToolError::ExecutionFailed(_)),
+            "retry_on: [timeout] must be ExecutionFailed, got {err}"
+        );
+        assert_eq!(guest, 2, "max_attempts: 2 runs the spinning guest twice");
+        assert_eq!(
+            puts.load(Ordering::SeqCst),
+            0,
+            "a timed-out run drops the buffered result_put; nothing is applied"
+        );
+    }
+
+    /// `retry_on: [timeout]` retries the wall-clock guardrail and does not
+    /// retry catalog 503 (`http`) or transport (`io`). The positive timeout
+    /// case fails if the `timeout` → `execution` rewrite is removed.
+    #[cfg(feature = "wasm-plugin")]
+    #[tokio::test]
+    async fn wasm_timeout_token_rewrite_retries_timeout_but_not_http_or_transport() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+        let timeout_only = serde_json::json!({
+            "max_retries": 1,
+            "retry_on": ["timeout"],
+            "initial_delay_ms": 0
+        });
+
+        let limits = crate::plugin::PluginLimits {
+            fuel: None,
+            timeout: Some(Duration::from_millis(50)),
+            max_memory_bytes: None,
+        };
+        let fetches = Arc::new(AtomicU32::new(0));
+        let (result, guest) = run_scripted_wasm(
+            Some(timeout_only.clone()),
+            ScriptedPluginSource::new(fetches, 0, ScriptedFault::Transport, WASM_SPIN_WAT),
+            limits,
+            "http://127.0.0.1:9",
+        )
+        .await;
+        let err = result.expect_err("the opted-in timeout still fails");
+        assert!(
+            matches!(err, noetl_tools::error::ToolError::ExecutionFailed(_)),
+            "retry_on: [timeout] must retry the wall-clock trip, got {err}"
+        );
+        assert_eq!(
+            guest, 2,
+            "retry_on: [timeout] must invoke the guest again after the rewrite"
+        );
+
+        let fetches = Arc::new(AtomicU32::new(0));
+        let (result, guest) = run_scripted_wasm(
+            Some(timeout_only.clone()),
+            ScriptedPluginSource::new(
+                fetches.clone(),
+                8,
+                ScriptedFault::Status(503),
+                crate::plugin::ECHO_PLUGIN_WAT,
+            ),
+            unlimited_limits(),
+            "http://127.0.0.1:9",
+        )
+        .await;
+        let err = result.expect_err("503 is Http, not the rewritten timeout token");
+        assert!(
+            matches!(err, noetl_tools::error::ToolError::Http(_)),
+            "503 must be Http, got {err}"
+        );
+        assert_eq!(guest, 0);
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "retry_on: [timeout] does not retry catalog 503"
+        );
+
+        let fetches = Arc::new(AtomicU32::new(0));
+        let (result, guest) = run_scripted_wasm(
+            Some(timeout_only),
+            ScriptedPluginSource::new(
+                fetches.clone(),
+                8,
+                ScriptedFault::Transport,
+                crate::plugin::ECHO_PLUGIN_WAT,
+            ),
+            unlimited_limits(),
+            "http://127.0.0.1:9",
+        )
+        .await;
+        let err = result.expect_err("transport is Io, not the rewritten timeout token");
+        assert!(
+            matches!(err, noetl_tools::error::ToolError::Io(_)),
+            "transport must be Io, got {err}"
+        );
+        assert_eq!(guest, 0);
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "retry_on: [timeout] does not retry a transport error"
+        );
+    }
+
+    /// `retry_on: [timeout, http]` still retries catalog 503 after the
+    /// `timeout` token is rewritten, retries the wall-clock guardrail, and
+    /// does not retry a transport error.
+    #[cfg(feature = "wasm-plugin")]
+    #[tokio::test]
+    async fn wasm_mixed_timeout_http_filter_retries_http_and_timeout_only() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+        let mixed = serde_json::json!({
+            "max_retries": 1,
+            "retry_on": ["timeout", "http"],
+            "initial_delay_ms": 0
+        });
+
+        let fetches = Arc::new(AtomicU32::new(0));
+        let (result, guest) = run_scripted_wasm(
+            Some(mixed.clone()),
+            ScriptedPluginSource::new(
+                fetches.clone(),
+                1,
+                ScriptedFault::Status(503),
+                crate::plugin::ECHO_PLUGIN_WAT,
+            ),
+            unlimited_limits(),
+            "http://127.0.0.1:9",
+        )
+        .await;
+        assert!(result
+            .expect("503 stays retryable under [timeout, http]")
+            .is_success());
+        assert_eq!(guest, 1, "guest runs on the successful fetch");
+        assert_eq!(fetches.load(Ordering::SeqCst), 2, "503 then the module");
+
+        let fetches = Arc::new(AtomicU32::new(0));
+        let (result, guest) = run_scripted_wasm(
+            Some(mixed.clone()),
+            ScriptedPluginSource::new(
+                fetches.clone(),
+                8,
+                ScriptedFault::Transport,
+                crate::plugin::ECHO_PLUGIN_WAT,
+            ),
+            unlimited_limits(),
+            "http://127.0.0.1:9",
+        )
+        .await;
+        let err = result.expect_err("transport is outside [timeout, http]");
+        assert!(
+            matches!(err, noetl_tools::error::ToolError::Io(_)),
+            "transport must be Io, got {err}"
+        );
+        assert_eq!(guest, 0);
+        assert_eq!(
+            fetches.load(Ordering::SeqCst),
+            1,
+            "retry_on: [timeout, http] does not retry a transport error"
+        );
+
+        let limits = crate::plugin::PluginLimits {
+            fuel: None,
+            timeout: Some(Duration::from_millis(50)),
+            max_memory_bytes: None,
+        };
+        let fetches = Arc::new(AtomicU32::new(0));
+        let (result, guest) = run_scripted_wasm(
+            Some(mixed),
+            ScriptedPluginSource::new(fetches, 0, ScriptedFault::Transport, WASM_SPIN_WAT),
+            limits,
+            "http://127.0.0.1:9",
+        )
+        .await;
+        let err = result.expect_err("the opted-in timeout still fails");
+        assert!(
+            matches!(err, noetl_tools::error::ToolError::ExecutionFailed(_)),
+            "mixed filter must still opt the wall-clock trip in, got {err}"
+        );
+        assert_eq!(guest, 2, "retry_on: [timeout, http] retries the timeout");
+    }
+
+    /// `retry_on: [execution]` is not a wall-clock opt-in. The trip stays
+    /// `Script`, and the guest is not run again.
+    #[cfg(feature = "wasm-plugin")]
+    #[tokio::test]
+    async fn wasm_execution_token_does_not_retry_wall_clock_timeout() {
+        use std::sync::atomic::AtomicU32;
+        use std::time::Duration;
+        let limits = crate::plugin::PluginLimits {
+            fuel: None,
+            timeout: Some(Duration::from_millis(50)),
+            max_memory_bytes: None,
+        };
+        let fetches = Arc::new(AtomicU32::new(0));
+        let (result, guest) = run_scripted_wasm(
+            Some(serde_json::json!({
+                "max_retries": 5,
+                "retry_on": ["execution"],
+                "initial_delay_ms": 0
+            })),
+            ScriptedPluginSource::new(fetches, 0, ScriptedFault::Transport, WASM_SPIN_WAT),
+            limits,
+            "http://127.0.0.1:9",
+        )
+        .await;
+        let err = result.expect_err("execution is not a timeout opt-in");
+        assert!(
+            matches!(err, noetl_tools::error::ToolError::Script(_)),
+            "wall-clock without a timeout token must stay Script, got {err}"
+        );
+        assert_eq!(guest, 1, "the guardrail is not retried");
+    }
+
+    /// A guest trap stays `Script` under `retry_on: [timeout]`. The rewrite
+    /// does not turn that trap into a retryable `execution` failure.
+    #[cfg(feature = "wasm-plugin")]
+    #[tokio::test]
+    async fn wasm_timeout_token_rewrite_does_not_retry_a_guest_trap() {
+        use std::sync::atomic::AtomicU32;
+        let fetches = Arc::new(AtomicU32::new(0));
+        let (result, guest) = run_scripted_wasm(
+            Some(serde_json::json!({
+                "max_retries": 5,
+                "retry_on": ["timeout"],
+                "initial_delay_ms": 0
+            })),
+            ScriptedPluginSource::new(fetches, 0, ScriptedFault::Transport, WASM_TRAP_WAT),
+            unlimited_limits(),
+            "http://127.0.0.1:9",
+        )
+        .await;
+        let err = result.expect_err("a trap is terminal");
+        assert!(
+            matches!(err, noetl_tools::error::ToolError::Script(_)),
+            "a guest trap must stay Script, got {err}"
+        );
+        assert_eq!(
+            guest, 1,
+            "the rewritten timeout token does not retry a trap"
+        );
+    }
+
+    /// The engine clone rewrites only the `timeout` token. Other entries stay
+    /// as written, and the original policy is left unchanged.
+    #[cfg(feature = "wasm-plugin")]
+    #[test]
+    fn wasm_retry_policy_rewrite_leaves_other_tokens_and_the_original() {
+        use noetl_tools::retry::RetryConfig;
+
+        let mixed = RetryConfig::from_value(&serde_json::json!({
+            "retry_on": ["timeout", "http", "execution"]
+        }))
+        .unwrap();
+        let engine = wasm_retry_policy_for_engine(&mixed);
+        assert_eq!(
+            mixed.retry_on.as_deref(),
+            Some(
+                [
+                    "timeout".to_string(),
+                    "http".to_string(),
+                    "execution".to_string()
+                ]
+                .as_slice()
+            ),
+            "the step policy is not rewritten in place"
+        );
+        assert_eq!(
+            engine.retry_on.as_deref(),
+            Some(
+                [
+                    "execution".to_string(),
+                    "http".to_string(),
+                    "execution".to_string()
+                ]
+                .as_slice()
+            )
+        );
+
+        let execution_only =
+            RetryConfig::from_value(&serde_json::json!({"retry_on": ["execution"]})).unwrap();
+        let engine = wasm_retry_policy_for_engine(&execution_only);
+        assert_eq!(
+            engine.retry_on.as_deref(),
+            Some(["execution".to_string()].as_slice()),
+            "execution is not rewritten to timeout"
+        );
+        assert!(!wasm_timeout_retry_opt_in(Some(&execution_only)));
+        assert!(wasm_timeout_retry_opt_in(Some(&mixed)));
     }
 
     #[cfg(feature = "wasm-plugin")]
