@@ -36,7 +36,7 @@
 //!   after_consecutive_errors: 0   # default 0 = only a permanent failure triggers `action`
 //!   backoff: { initial_ms: 500, max_ms: 30000 }  # persistent mode, once triggered
 //!   alert:
-//!     enabled: false              # default: no subscription.source.* events
+//!     enabled: false              # default: no .alert/.recovered events, no playbook
 //!     after: 3                    # consecutive transient errors before the first alert
 //!     cooldown_secs: 300          # 0 = alert once per failure episode
 //!     playbook: ops/alerts/source # optional, started via POST /api/execute
@@ -52,18 +52,21 @@
 //!   Pub/Sub) keeps its fixed 500 ms retry, also once
 //!   `after_consecutive_errors` is reached; `backoff` does not apply to it.
 //! * **`action: fail`**: once triggered, emit `subscription.source.failed`
-//!   (when alerts are enabled), shut the persistent handle down, `drain`,
-//!   `deactivate` and exit the runtime with an error.
-//! * **Events** (only with `alert.enabled: true`):
+//!   (status `FAILED`, always, regardless of `alert.enabled`), shut the
+//!   persistent handle down, `drain`, `deactivate` and exit the runtime with
+//!   an error.  The event is always attempted, also when the worker
+//!   shutdown signal interrupts its delivery or the alert before it; it is
+//!   best-effort: a delivery still pending 2 s after shutdown is abandoned.
+//! * **Alert events** (only with `alert.enabled: true`):
 //!   `subscription.source.alert` (status `ALERT`; after `alert.after`
 //!   consecutive errors, immediately on a permanent failure or a triggered
-//!   action, repeated at most once per `cooldown_secs`),
+//!   action, repeated at most once per `cooldown_secs`) and
 //!   `subscription.source.recovered` (`RECOVERED`; closes an episode that
-//!   alerted) and `subscription.source.failed` (`FAILED`; `action: fail`
-//!   only).  `alert.playbook` is started with `{ "alert": <context> }` next
-//!   to every `.alert` event, so NoETL DSL `next.arcs[].when` routing decides
-//!   who is notified.  `alert.enabled: false` silences all of them; the
-//!   `source poll failed` warn log and the source-failure metric are kept.
+//!   alerted).  `alert.playbook` is started with `{ "alert": <context> }`
+//!   next to every `.alert` event, so NoETL DSL `next.arcs[].when` routing
+//!   decides who is notified.  `alert.enabled: false` silences `.alert`,
+//!   `.recovered` and the playbook (not `.failed`); the `source poll failed`
+//!   warn log and the source-failure metric are kept.
 //!
 //! Known limitation: noetl-tools 6.6.0 records a persistent pull that hits
 //! its client timeout only in `stats().pull_timeouts` (health and
@@ -138,6 +141,9 @@ const POLL_IDLE_MS: u64 = 500;
 const STATE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Persistent-source shutdown grace, matching the 6.6.0 docs example.
 const PERSISTENT_SHUTDOWN_WITHIN: Duration = Duration::from_secs(5);
+/// How long `subscription.source.failed` delivery may extend a worker
+/// shutdown that arrived before or during it (bounds a hung control plane).
+const FAILED_EVENT_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
 // ---------------------------------------------------------------------------
 // Parsed spec
@@ -216,8 +222,8 @@ const DEFAULT_DEDUP_WINDOW_SECS: u64 = 300;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureAction {
-    /// Emit `subscription.source.failed` (when `alert.enabled`) and exit the
-    /// runtime with an error (persistent shutdown, `drain`, `deactivate`,
+    /// Emit `subscription.source.failed` (regardless of `alert.enabled`) and
+    /// exit the runtime with an error (persistent shutdown, `drain`, `deactivate`,
     /// non-zero exit).  Opt-in.
     Fail,
     /// Default: never exit because of the source.  A permanently failed
@@ -272,10 +278,12 @@ impl FailureBackoffCfg {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SourceAlertCfg {
-    /// Emit `subscription.source.*` events and start `playbook` (default
-    /// `false`, so existing subscriptions stay silent).  `false` silences
-    /// `.alert`, `.recovered` and `.failed` alike; the warn log and the
-    /// source-failure metric are emitted regardless.
+    /// Emit `subscription.source.alert` / `.recovered` events and start
+    /// `playbook` (default `false`, so existing subscriptions stay silent
+    /// under the default `keep_running`).  `false` silences `.alert`,
+    /// `.recovered` and the playbook only: `subscription.source.failed` is
+    /// still written whenever `action: fail` triggers, and the warn log and
+    /// the source-failure metric are emitted regardless.
     pub enabled: bool,
     /// Consecutive transient errors before the first alert (default 3).  A
     /// permanent failure alerts immediately.
@@ -2040,8 +2048,8 @@ impl SubscriptionRuntime {
 
     /// Account for a source failure: count it, alert (with cooldown +
     /// optional playbook; a triggered action always alerts once per
-    /// cooldown; nothing is emitted unless `alert.enabled`), apply
-    /// `on_source_failure.action`, and wait out the retry delay (persistent
+    /// cooldown; only with `alert.enabled`), apply `on_source_failure.action`
+    /// (`fail` always emits `.failed`), and wait out the retry delay (persistent
     /// backoff once triggered, else [`POLL_IDLE_MS`]).  Returns `Err` when the runtime must fail, `Ok(false)` when the
     /// shutdown signal fired (notifications are raced against it), `Ok(true)`
     /// to keep looping.
@@ -2137,20 +2145,31 @@ impl SubscriptionRuntime {
         }
 
         if triggered && cfg.action == FailureAction::Fail {
-            // `.failed` is a notification like `.alert`: `alert.enabled: false`
-            // silences it too (the runtime still exits with the error).
-            if cfg.alert.enabled && !stopping {
-                // Best-effort; a shutdown meanwhile just skips the event.
-                let _ = unless_shutdown(
-                    shutdown,
-                    self.emit_source_event(
-                        subscription_id,
-                        "subscription.source.failed",
-                        "FAILED",
-                        context(failures),
-                    ),
-                )
-                .await;
+            // `.failed` records the terminal action, so it is written whenever
+            // `action: fail` triggers, regardless of `alert.enabled` (which
+            // only gates `.alert`, `.recovered` and the alert playbook).
+            // It is attempted even when shutdown interrupted the alert
+            // (`stopping`) or fires during this delivery; from then on the
+            // same request gets at most FAILED_EVENT_SHUTDOWN_GRACE, so a hung
+            // control plane cannot hold up the shutdown.  Once `shutdown` has
+            // completed it is never polled again.
+            let emit = self.emit_source_event(
+                subscription_id,
+                "subscription.source.failed",
+                "FAILED",
+                context(failures),
+            );
+            tokio::pin!(emit);
+            let delivered = !stopping && unless_shutdown(shutdown, emit.as_mut()).await.is_some();
+            if !delivered
+                && tokio::time::timeout(FAILED_EVENT_SHUTDOWN_GRACE, emit)
+                    .await
+                    .is_err()
+            {
+                tracing::debug!(
+                    subscription_id,
+                    "subscription.source.failed delivery abandoned at shutdown"
+                );
             }
             anyhow::bail!(
                 "subscription source '{source_name}' failed ({kind}, {} consecutive poll errors): {scrubbed}",
@@ -3936,6 +3955,48 @@ spec:
     }
 
     #[tokio::test(start_paused = true)]
+    async fn permanent_failure_under_fail_emits_failed_with_alerts_omitted() {
+        // `alert.enabled` omitted (default false): `.failed` is still written
+        // exactly once; `.alert`, `.recovered` and the alert playbook are not.
+        let log = Log::default();
+        let control = Arc::new(FakeControl::new(
+            pubsub_spec(
+                "  mode: persistent\n  on_source_failure: { action: fail, alert: { playbook: ops/alert } }\n",
+            ),
+            log.clone(),
+            &["ACTIVE"],
+        ));
+        let factory = Arc::new(FakeFactory::new(log.clone()).with_persistent(script(
+            "p1",
+            &log,
+            vec![Step::Fail("PERMISSION_DENIED")],
+        )));
+        let err = runtime(control.clone(), factory)
+            .run_inner(std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("permanent"), "{err}");
+
+        let failed = control.events_of("subscription.source.failed");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].status, "FAILED");
+        assert_eq!(failed[0].context["failure_kind"], "permanent");
+        assert_eq!(failed[0].context["action"], "fail");
+        assert!(control.events_of("subscription.source.alert").is_empty());
+        assert!(control
+            .events_of("subscription.source.recovered")
+            .is_empty());
+        assert!(control.executes_of("ops/alert").is_empty());
+
+        let log = entries(&log);
+        let failed = index_of(&log, "event:subscription.source.failed");
+        let shutdown = index_of(&log, "p1:shutdown");
+        assert!(failed < shutdown, "{log:?}");
+        assert!(shutdown < index_of(&log, "drain"));
+        assert!(index_of(&log, "drain") < index_of(&log, "deactivate"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn permanent_failure_under_keep_running_rebuilds_and_recovers() {
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
@@ -4027,6 +4088,10 @@ spec:
         .unwrap_err();
         assert!(format!("{err}").contains("permanent"), "{err}");
         assert_eq!(p1.poll_times.lock().unwrap().len(), 1);
+        // Alerts default to disabled, but the triggered `action: fail` still
+        // writes `.failed` once.
+        assert_eq!(control.events_of("subscription.source.failed").len(), 1);
+        assert!(control.events_of("subscription.source.alert").is_empty());
         let log = entries(&log);
         assert_eq!(log.iter().filter(|s| *s == "build_persistent").count(), 1);
         assert!(index_of(&log, "p1:shutdown") < index_of(&log, "drain"));
@@ -4219,7 +4284,7 @@ spec:
     async fn repeated_transient_errors_fail_when_threshold_set() {
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
-            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p }\n  on_source_failure: { action: fail, after_consecutive_errors: 3, alert: { enabled: false } }\n".to_string(),
+            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p }\n  on_source_failure: { action: fail, after_consecutive_errors: 3, alert: { enabled: false, playbook: ops/alert } }\n".to_string(),
             log.clone(),
             &["ACTIVE"],
         ));
@@ -4233,12 +4298,23 @@ spec:
             .await
             .unwrap_err();
         assert!(format!("{err}").contains("3 consecutive"), "{err}");
-        // Alerts disabled: no `.alert` and no `.failed`, the runtime still
-        // exits with the error after drain + deactivate.
+        // Alerts disabled: no `.alert` / `.recovered` and no alert playbook,
+        // but `action: fail` still writes `.failed` exactly once, then the
+        // runtime exits with the error after drain + deactivate.
         assert!(control.events_of("subscription.source.alert").is_empty());
-        assert!(control.events_of("subscription.source.failed").is_empty());
+        assert!(control
+            .events_of("subscription.source.recovered")
+            .is_empty());
+        assert!(control.executes_of("ops/alert").is_empty());
+        let failed = control.events_of("subscription.source.failed");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].status, "FAILED");
+        assert_eq!(failed[0].context["action"], "fail");
+        assert_eq!(failed[0].context["action_triggered"], true);
+        assert_eq!(failed[0].context["consecutive_failures"], 3);
         let log = entries(&log);
         assert_eq!(log.iter().filter(|s| *s == "s:poll").count(), 3);
+        assert!(index_of(&log, "event:subscription.source.failed") < index_of(&log, "drain"));
         assert!(index_of(&log, "drain") < index_of(&log, "deactivate"));
     }
 
@@ -4791,8 +4867,8 @@ spec:
         assert_eq!(start.elapsed(), Duration::from_secs(2));
         assert_eq!(control.events_of("subscription.source.alert").len(), 1);
 
-        // fail: the hung alert is abandoned and `.failed` skipped, but the
-        // runtime still exits with the source error.
+        // fail: the hung alert is abandoned; `.failed` is still attempted
+        // (bounded by the grace) and the runtime exits with the source error.
         let log = Log::default();
         let mut control = FakeControl::new(
             pubsub_spec(
@@ -4814,9 +4890,87 @@ spec:
             .await
             .unwrap_err();
         assert!(format!("{err}").contains("permanent"), "{err}");
-        assert_eq!(start.elapsed(), Duration::from_secs(2));
-        assert!(control.events_of("subscription.source.failed").is_empty());
+        // Only the grace is added, not the 30s hung call.
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_secs(2) + FAILED_EVENT_SHUTDOWN_GRACE
+        );
+        assert_eq!(control.events_of("subscription.source.alert").len(), 1);
+        let failed = control.events_of("subscription.source.failed");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].status, "FAILED");
         let log = entries(&log);
+        assert!(
+            index_of(&log, "event:subscription.source.alert")
+                < index_of(&log, "event:subscription.source.failed")
+        );
+        assert!(index_of(&log, "event:subscription.source.failed") < index_of(&log, "p1:shutdown"));
         assert!(index_of(&log, "p1:shutdown") < index_of(&log, "drain"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_during_alert_under_fail_emits_failed_without_repolling_signal() {
+        // Shutdown completes while the `.alert` delivery hangs; the signal
+        // panics if polled again, so `.failed` must not race it a second time.
+        struct ReadyOnceThenPanic(std::pin::Pin<Box<tokio::time::Sleep>>, bool);
+        impl std::future::Future for ReadyOnceThenPanic {
+            type Output = ();
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                assert!(!self.1, "shutdown signal polled after completion");
+                let ready = self.0.as_mut().poll(cx).is_ready();
+                if ready {
+                    self.1 = true;
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+        }
+        for delay in [Duration::from_secs(30), Duration::from_millis(100)] {
+            let log = Log::default();
+            let mut control = FakeControl::new(
+                pubsub_spec(
+                    "  mode: persistent\n  on_source_failure: { action: fail, alert: { enabled: true, playbook: ops/alert } }\n",
+                ),
+                log.clone(),
+                &["ACTIVE"],
+            );
+            control.notify_delay = Some(delay);
+            let control = Arc::new(control);
+            let factory = Arc::new(FakeFactory::new(log.clone()).with_persistent(script(
+                "p1",
+                &log,
+                vec![Step::Fail("PERMISSION_DENIED")],
+            )));
+            let start = tokio::time::Instant::now();
+            // The signal fires during the alert (t=0.05s / 2s) in both cases.
+            let fire = if delay > Duration::from_secs(1) {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_millis(50)
+            };
+            let signal = ReadyOnceThenPanic(Box::pin(tokio::time::sleep(fire)), false);
+            let err = runtime(control.clone(), factory)
+                .run_inner(signal)
+                .await
+                .unwrap_err();
+            assert!(format!("{err}").contains("permanent"), "{err}");
+            let failed = control.events_of("subscription.source.failed");
+            assert_eq!(failed.len(), 1, "delay {delay:?}");
+            // The alert is cut at the signal; `.failed` then runs to
+            // completion or is cut at the grace, whichever comes first.
+            assert_eq!(
+                start.elapsed(),
+                fire + delay.min(FAILED_EVENT_SHUTDOWN_GRACE),
+                "delay {delay:?}"
+            );
+            assert!(control.executes_of("ops/alert").is_empty());
+            let log = entries(&log);
+            assert!(index_of(&log, "p1:shutdown") < index_of(&log, "drain"));
+            assert!(index_of(&log, "drain") < index_of(&log, "deactivate"));
+        }
     }
 }
