@@ -27,13 +27,49 @@
 //!
 //! ### Source failures
 //!
-//! `spec.on_source_failure` makes the reaction to a failing source tunable:
-//! alert events (`subscription.source.alert` / `.recovered` / `.failed`), an
-//! optional alert playbook (so NoETL DSL `next.arcs[].when` routing decides
-//! who is notified), and `action: fail | keep_running`. A permanently failed
-//! persistent source (`SourceHealth::Failed`) fails the runtime by default;
-//! under `keep_running` the handle is shut down and rebuilt with backoff (the
-//! `auth_alias` credential is re-resolved for every rebuild).
+//! `spec.on_source_failure` makes the reaction to a failing source tunable.
+//! Every key is optional; an absent block equals all defaults:
+//!
+//! ```yaml
+//! on_source_failure:
+//!   action: keep_running          # default; or `fail`
+//!   after_consecutive_errors: 0   # default 0 = only a permanent failure triggers `action`
+//!   backoff: { initial_ms: 500, max_ms: 30000 }  # persistent mode, once triggered
+//!   alert:
+//!     enabled: false              # default: no subscription.source.* events
+//!     after: 3                    # consecutive transient errors before the first alert
+//!     cooldown_secs: 300          # 0 = alert once per failure episode
+//!     playbook: ops/alerts/source # optional, started via POST /api/execute
+//!     execution_pool: alerts      # optional, falls back to dispatch.execution_pool
+//! ```
+//!
+//! * **`action: keep_running`** (default): the runtime never exits because of
+//!   the source.  A permanently failed persistent handle
+//!   (`SourceHealth::Failed`, or `ShutDown` while the worker is not
+//!   stopping, i.e. the driver exited unexpectedly) is shut down and rebuilt with exponential
+//!   `backoff` (the `auth_alias` credential is re-resolved for every
+//!   rebuild).  A bounded poll source (NATS, Kafka, timer, poll-mode
+//!   Pub/Sub) keeps its fixed 500 ms retry, also once
+//!   `after_consecutive_errors` is reached; `backoff` does not apply to it.
+//! * **`action: fail`**: once triggered, emit `subscription.source.failed`
+//!   (when alerts are enabled), shut the persistent handle down, `drain`,
+//!   `deactivate` and exit the runtime with an error.
+//! * **Events** (only with `alert.enabled: true`):
+//!   `subscription.source.alert` (status `ALERT`; after `alert.after`
+//!   consecutive errors, immediately on a permanent failure or a triggered
+//!   action, repeated at most once per `cooldown_secs`),
+//!   `subscription.source.recovered` (`RECOVERED`; closes an episode that
+//!   alerted) and `subscription.source.failed` (`FAILED`; `action: fail`
+//!   only).  `alert.playbook` is started with `{ "alert": <context> }` next
+//!   to every `.alert` event, so NoETL DSL `next.arcs[].when` routing decides
+//!   who is notified.  `alert.enabled: false` silences all of them; the
+//!   `source poll failed` warn log and the source-failure metric are kept.
+//!
+//! Known limitation: noetl-tools 6.6.0 records a persistent pull that hits
+//! its client timeout only in `stats().pull_timeouts` (health and
+//! `transient_errors` are unchanged).  Healthy idle long-polls time out too,
+//! so the runtime does not alert on timeouts: an outage in which every pull
+//! silently times out is not reported as a source failure.
 //!
 //! A persistent `poll` returns `Ok(empty)` while the handle is `Starting` or
 //! retrying internally, so persistent failure tracking follows
@@ -41,8 +77,10 @@
 //! while the handle is in `Backoff` (via `stats().transient_errors` / the
 //! backoff `attempt`) count as transient poll errors, `Starting` / `Paused`
 //! leave the failure episode untouched, and an episode only ends (and
-//! `.recovered` is only emitted) once messages arrive or health reports
-//! `Connected`.
+//! `.recovered` is only emitted) once messages arrive from a handle that is
+//! neither `Failed` nor in `Backoff`, or health reports `Connected`.
+//! Messages a failed / backing-off handle still hands out from its buffer are
+//! dispatched first; the failure is accounted afterwards.
 //!
 //! Crucially the runtime **does not execute playbook logic** and **never
 //! touches `noetl.*` tables** — it calls the server API
@@ -91,7 +129,9 @@ const RUNTIME_BATCH_DEFAULT: u32 = 100;
 /// Idle backoff when a poll returns no messages (avoids a busy spin on an
 /// empty source beyond the poll's own `timeout_ms`).  A persistent `poll`
 /// with a positive wait already blocks on its local buffer, so persistent
-/// mode only idles here when the effective wait is `0`.
+/// mode idles the full interval only when the effective wait is `0`, the
+/// remainder of it when the wait is below this value, and not at all
+/// otherwise.
 const POLL_IDLE_MS: u64 = 500;
 /// How often the loop re-reads the subscription's lifecycle state to honor
 /// pause/resume/drain without a server round-trip per message.
@@ -176,13 +216,16 @@ const DEFAULT_DEDUP_WINDOW_SECS: u64 = 300;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailureAction {
-    /// Emit `subscription.source.failed` and exit the runtime with an error
-    /// (persistent shutdown, `drain`, `deactivate`, non-zero exit).  Default:
-    /// a permanently failed persistent source never recovers on its own.
-    #[default]
+    /// Emit `subscription.source.failed` (when `alert.enabled`) and exit the
+    /// runtime with an error (persistent shutdown, `drain`, `deactivate`,
+    /// non-zero exit).  Opt-in.
     Fail,
-    /// Keep the loop alive with exponential backoff; a failed persistent
-    /// handle is shut down and rebuilt.
+    /// Default: never exit because of the source.  A permanently failed
+    /// persistent handle is shut down and rebuilt with exponential `backoff`
+    /// (credential re-resolved each time); a triggered persistent episode
+    /// retries with the same backoff.  A bounded poll source keeps its fixed
+    /// [`POLL_IDLE_MS`] retry even once `after_consecutive_errors` is reached.
+    #[default]
     KeepRunning,
 }
 
@@ -196,7 +239,8 @@ impl FailureAction {
 }
 
 /// Backoff between retries once the failure action triggered under
-/// `keep_running`.
+/// `keep_running` in persistent mode (bounded poll sources always retry
+/// after [`POLL_IDLE_MS`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FailureBackoffCfg {
@@ -228,7 +272,10 @@ impl FailureBackoffCfg {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SourceAlertCfg {
-    /// Emit alert events (default true).
+    /// Emit `subscription.source.*` events and start `playbook` (default
+    /// `false`, so existing subscriptions stay silent).  `false` silences
+    /// `.alert`, `.recovered` and `.failed` alike; the warn log and the
+    /// source-failure metric are emitted regardless.
     pub enabled: bool,
     /// Consecutive transient errors before the first alert (default 3).  A
     /// permanent failure alerts immediately.
@@ -246,7 +293,7 @@ pub struct SourceAlertCfg {
 impl Default for SourceAlertCfg {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             after: 3,
             cooldown_secs: 300,
             playbook: None,
@@ -255,18 +302,27 @@ impl Default for SourceAlertCfg {
     }
 }
 
-/// `spec.on_source_failure`: tunable reaction to source poll failures.
+/// `spec.on_source_failure`: tunable reaction to source poll failures (see
+/// the module docs for the YAML shape and events).  The default is silent
+/// and resilient: `keep_running`, alerts disabled.
+///
+/// Limitation: a persistent pull that hits its client timeout is only
+/// counted in the crate's `stats().pull_timeouts` (health stays as is), and
+/// healthy idle long-polls time out too, so timeouts are not treated as
+/// failures: an outage where every pull silently times out raises no alert.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SourceFailureCfg {
-    /// `fail` (default) or `keep_running`.
+    /// `keep_running` (default) or `fail`.
     pub action: FailureAction,
     /// `0` (default): only a permanent failure (`SourceHealth::Failed`)
     /// triggers `action`.  `> 0`: this many consecutive poll errors trigger it
-    /// too (opt-in for bounded sources, which never report a permanent
-    /// failure).
+    /// too (bounded sources never report a permanent failure).  A bounded
+    /// source triggered under `keep_running` keeps retrying every
+    /// [`POLL_IDLE_MS`]; it only changes behavior under `action: fail`.
     pub after_consecutive_errors: u32,
-    /// Backoff once the action triggered under `keep_running`.
+    /// Persistent-mode backoff once the action triggered under
+    /// `keep_running` (rebuild / retry delay).
     pub backoff: FailureBackoffCfg,
     /// Alert events / playbook.
     pub alert: SourceAlertCfg,
@@ -293,6 +349,14 @@ fn parse_source_failure(spec: &serde_yaml::Value) -> Result<SourceFailureCfg> {
         }
     }
     Ok(cfg)
+}
+
+/// Whether the spec explicitly sets `on_source_failure.backoff` (only
+/// meaningful for persistent sources; bounded sources ignore it).
+fn source_failure_sets_backoff(spec: &serde_yaml::Value) -> bool {
+    spec.get("on_source_failure")
+        .and_then(|f| f.get("backoff"))
+        .is_some_and(|b| !b.is_null())
 }
 
 // ---------------------------------------------------------------------------
@@ -370,7 +434,8 @@ fn parse_source_mode(spec: &serde_yaml::Value) -> Result<SourceMode> {
 }
 
 /// The parsed `persistent:` block plus whether `max_outstanding_messages`
-/// was set explicitly (drives warn-vs-info when it is clamped).
+/// was set explicitly (an explicit value above `limits.max_in_flight` is
+/// rejected; the crate default is clamped).
 struct PersistentBlock {
     config: PersistentConfig,
     explicit_max_outstanding: bool,
@@ -435,7 +500,19 @@ fn parse_persistent_block(spec: &serde_yaml::Value, mode: SourceMode) -> Result<
 /// Clamp the persistent config into its documented ranges, then bound the
 /// prefetch by `limits.max_in_flight` so the background driver never leases
 /// more than the worker may hold.
-fn effective_persistent_config(block: PersistentBlock, limits: &LimitsCfg) -> PersistentConfig {
+///
+/// An explicit `persistent.max_outstanding_messages` above
+/// `limits.max_in_flight` is a spec error.  The comparison uses the value as
+/// written in the spec, before [`PersistentConfig::validated`] clamps it into
+/// the crate's `1..=10000` range, so e.g. `20000` against a cap of `15000` is
+/// rejected even though its clamped form (10000) would fit.  The crate
+/// default (100) was not chosen by the author, so it is clamped down to
+/// `max_in_flight` (info) instead of rejected.
+fn effective_persistent_config(
+    block: PersistentBlock,
+    limits: &LimitsCfg,
+) -> Result<PersistentConfig> {
+    let configured = block.config.max_outstanding_messages;
     let (mut cfg, clamped) = block.config.validated();
     if !clamped.is_empty() {
         tracing::warn!(
@@ -444,20 +521,17 @@ fn effective_persistent_config(block: PersistentBlock, limits: &LimitsCfg) -> Pe
         );
     }
     if let Some(cap) = limits.max_in_flight {
+        if block.explicit_max_outstanding && configured > cap {
+            anyhow::bail!(
+                "subscription persistent.max_outstanding_messages ({configured}) is higher than limits.max_in_flight ({cap}); set it to at most {cap} or raise limits.max_in_flight"
+            );
+        }
         if cfg.max_outstanding_messages > cap {
-            if block.explicit_max_outstanding {
-                tracing::warn!(
-                    configured = cfg.max_outstanding_messages,
-                    max_in_flight = cap,
-                    "persistent.max_outstanding_messages exceeds limits.max_in_flight; clamped"
-                );
-            } else {
-                tracing::info!(
-                    default = cfg.max_outstanding_messages,
-                    max_in_flight = cap,
-                    "persistent.max_outstanding_messages defaulted above limits.max_in_flight; clamped"
-                );
-            }
+            tracing::info!(
+                default = cfg.max_outstanding_messages,
+                max_in_flight = cap,
+                "persistent.max_outstanding_messages defaulted above limits.max_in_flight; clamped"
+            );
             cfg.max_outstanding_messages = cap;
         }
         if cfg.max_messages_per_pull > cfg.max_outstanding_messages {
@@ -469,7 +543,7 @@ fn effective_persistent_config(block: PersistentBlock, limits: &LimitsCfg) -> Pe
             cfg.max_messages_per_pull = cfg.max_outstanding_messages;
         }
     }
-    cfg
+    Ok(cfg)
 }
 
 /// The poll wait actually used: `timeout_ms` normalized once through
@@ -616,11 +690,17 @@ pub fn parse_spec(yaml: &serde_yaml::Value) -> Result<ParsedSpec> {
     };
 
     let persistent = match mode {
-        SourceMode::Persistent => effective_persistent_config(persistent_block, &limits),
+        SourceMode::Persistent => effective_persistent_config(persistent_block, &limits)?,
         SourceMode::Poll => persistent_block.config,
     };
 
     let on_source_failure = parse_source_failure(spec)?;
+    if mode == SourceMode::Poll && source_failure_sets_backoff(spec) {
+        tracing::warn!(
+            source = %source,
+            "on_source_failure.backoff is ignored for bounded (non-persistent) sources; they retry every {POLL_IDLE_MS} ms"
+        );
+    }
 
     // headers (directive allowlist) — optional.
     let directives = match spec.get("headers") {
@@ -983,7 +1063,8 @@ struct TransientWatermark {
 /// What a successful persistent poll says about the source.
 #[derive(Debug, PartialEq, Eq)]
 enum PersistentObservation {
-    /// Messages arrived or health is `Connected`: close the episode.
+    /// Messages arrived from a handle that is neither `Failed` nor in
+    /// `Backoff`, or health is `Connected`: close the episode.
     Recovered,
     /// `Starting` / `Paused` / backoff already counted: leave the tracker.
     Unchanged,
@@ -991,11 +1072,18 @@ enum PersistentObservation {
     Transient(u32),
     /// Health is `Failed` (the next poll would error).
     Failed,
+    /// Health is `ShutDown`: the driver finished, panicked or was dropped, so
+    /// polls only hand out what is left in the buffer and then return empty
+    /// (at once if the handle was shut down, otherwise after waiting out the
+    /// poll timeout; tools 6.6.0).  The loop treats it as a permanent failure
+    /// unless the worker itself is shutting down.
+    ShutDown,
 }
 
 /// Classify a successful persistent poll from the handle's health and its
 /// `transient_errors` counter, advancing `mark` so one backoff attempt is
-/// never counted twice across empty polls.
+/// never counted twice across polls.  Messages handed out from the buffer of
+/// a `Failed` / `Backoff` handle are not a recovery: health decides.
 fn classify_persistent_poll(
     received: u64,
     health: &SourceHealth,
@@ -1017,12 +1105,10 @@ fn classify_persistent_poll(
         }
         _ => 0,
     };
-    if received > 0 {
-        return PersistentObservation::Recovered;
-    }
     match health {
         SourceHealth::Connected => PersistentObservation::Recovered,
         SourceHealth::Failed { .. } => PersistentObservation::Failed,
+        SourceHealth::ShutDown => PersistentObservation::ShutDown,
         SourceHealth::Backoff { .. } => {
             let new = by_counter.max(u64::from(by_attempt));
             if new == 0 {
@@ -1031,7 +1117,9 @@ fn classify_persistent_poll(
                 PersistentObservation::Transient(u32::try_from(new).unwrap_or(u32::MAX))
             }
         }
-        // Starting, Paused, ShutDown (and future variants): no verdict yet.
+        // Delivered messages from any other state close the episode.
+        _ if received > 0 => PersistentObservation::Recovered,
+        // Starting, Paused (and future variants): no verdict yet.
         _ => PersistentObservation::Unchanged,
     }
 }
@@ -1497,6 +1585,7 @@ impl SubscriptionRuntime {
             // persistent handle missing after a failed rebuild counts as a
             // permanent poll error.
             let current = persistent.clone();
+            let poll_started = tokio::time::Instant::now();
             let outcome: Result<_> = {
                 let poll_span = tracing::info_span!(
                     "subscription.runtime.poll",
@@ -1524,12 +1613,18 @@ impl SubscriptionRuntime {
             // neither.  Persistent health decides (an empty `Ok` from a
             // `Starting` / backing-off handle is not a recovery).
             let mut recovered = false;
+            // Set when the shutdown signal was consumed while the poll still
+            // handed out messages: dispatch them, then stop without polling
+            // the (completed) signal again.
+            let mut stop_after_batch = false;
             let (outcome, failure) = match outcome {
                 Err(e) => {
                     let health = current.as_ref().map(|h| h.health());
                     let permanent = is_persistent
                         && match &health {
-                            Some(h) => matches!(h, SourceHealth::Failed { .. }),
+                            Some(h) => {
+                                matches!(h, SourceHealth::Failed { .. } | SourceHealth::ShutDown)
+                            }
                             None => true,
                         };
                     let failure = SourceFailure {
@@ -1573,6 +1668,34 @@ impl SubscriptionRuntime {
                                         health: Some(health),
                                     })
                                 }
+                                PersistentObservation::ShutDown => {
+                                    // The runtime never shuts the handle
+                                    // down inside the loop, but a stop racing
+                                    // the poll must not be misread as a
+                                    // source failure: exit normally, after
+                                    // dispatching anything already handed
+                                    // out.  The signal has now completed and
+                                    // must not be polled again, so the loop
+                                    // stops right after this batch.
+                                    if shutdown_fired(&mut shutdown).await {
+                                        if received == 0 {
+                                            tracing::info!(
+                                                subscription_id,
+                                                "shutdown signal received"
+                                            );
+                                            break;
+                                        }
+                                        stop_after_batch = true;
+                                        None
+                                    } else {
+                                        Some(SourceFailure {
+                                            error: "persistent source driver stopped unexpectedly (health ShutDown)".to_string(),
+                                            permanent: true,
+                                            count: 1,
+                                            health: Some(health),
+                                        })
+                                    }
+                                }
                                 PersistentObservation::Failed => {
                                     let error = match &health {
                                         SourceHealth::Failed { reason } => {
@@ -1598,108 +1721,42 @@ impl SubscriptionRuntime {
                 }
             };
 
-            if let Some(failure) = failure {
-                if !self
-                    .handle_poll_error(
-                        &mut failures,
-                        &failure,
-                        source_name,
-                        subscription_id,
-                        spec,
-                        &mut shutdown,
-                    )
-                    .await?
-                {
-                    break;
-                }
-                if failure.permanent && spec.on_source_failure.action == FailureAction::KeepRunning
-                {
-                    // The handle cannot recover: release it and rebuild.
-                    if let Some(old) = persistent.take() {
-                        let released = unless_shutdown(
+            // A failure observed while the poll still delivered messages (a
+            // failed / backing-off persistent handle handing out its buffer)
+            // is accounted after the batch is dispatched, so those messages
+            // are never dropped.
+            let deferred_failure = match failure {
+                Some(f) if outcome.as_ref().is_some_and(|o| o.count() > 0) => Some(f),
+                Some(f) => {
+                    if !self
+                        .account_source_failure(
+                            &mut failures,
+                            &f,
+                            persistent,
+                            &mut watermark,
+                            &mut pause,
+                            ctx,
+                            source_name,
+                            subscription_id,
+                            spec,
                             &mut shutdown,
-                            shutdown_persistent(subscription_id, old.as_ref()),
                         )
-                        .await;
-                        if released.is_none() {
-                            // Hand it back: the final shutdown in `run_inner`
-                            // completes the release (the crate keeps the
-                            // first caller's deadline).
-                            *persistent = Some(old);
-                            tracing::info!(subscription_id, "shutdown signal received");
-                            break;
-                        }
-                    }
-                    if shutdown_fired(&mut shutdown).await {
-                        tracing::info!(subscription_id, "shutdown signal received");
+                        .await?
+                    {
                         break;
                     }
-                    failures.rebuild_attempt = failures.rebuild_attempt.saturating_add(1);
-                    // Re-resolve the alias credential so a rotated secret is
-                    // picked up; a lookup failure is a failed rebuild.
-                    let fresh_ctx;
-                    let build_ctx = match spec.auth_alias.as_deref() {
-                        None => ctx,
-                        Some(alias) => {
-                            match unless_shutdown(&mut shutdown, self.resolve_context(Some(alias)))
-                                .await
-                            {
-                                None => {
-                                    tracing::info!(subscription_id, "shutdown signal received");
-                                    break;
-                                }
-                                Some(Ok(c)) => {
-                                    fresh_ctx = c;
-                                    &fresh_ctx
-                                }
-                                Some(Err(e)) => {
-                                    tracing::warn!(
-                                        subscription_id,
-                                        rebuild_attempt = failures.rebuild_attempt,
-                                        error = %crate::scrub::error_for_log(e.as_ref()),
-                                        "persistent source rebuild failed: credential lookup (retrying after backoff)"
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-                    match self.sources.build_persistent(
-                        &spec.source_cfg,
-                        build_ctx,
-                        spec.persistent.clone(),
-                    ) {
-                        Ok(handle) => {
-                            tracing::info!(
-                                subscription_id,
-                                rebuild_attempt = failures.rebuild_attempt,
-                                "persistent source rebuilt"
-                            );
-                            *persistent = Some(handle);
-                            watermark = TransientWatermark::default();
-                            pause.handle_paused = false;
-                            pause.apply(persistent.as_ref()).await;
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                subscription_id,
-                                rebuild_attempt = failures.rebuild_attempt,
-                                error = %crate::scrub::error_for_log(e.as_ref()),
-                                "persistent source rebuild failed (retrying after backoff)"
-                            );
-                        }
-                    }
+                    continue;
                 }
-                continue;
-            }
+                None => None,
+            };
             let Some(outcome) = outcome else {
                 continue;
             };
 
             // Close an open failure episode on a real recovery.  A shutdown
             // during the event emit stops the loop once this batch is handled.
-            let mut stopping = false;
-            if recovered && failures.consecutive > 0 {
+            let mut stopping = stop_after_batch;
+            if recovered && !stopping && failures.consecutive > 0 {
                 let episode = failures.episode;
                 let consecutive = failures.consecutive;
                 if failures.reset() {
@@ -1741,12 +1798,21 @@ impl SubscriptionRuntime {
                 }
                 // A persistent poll with a positive wait already blocked on its
                 // buffer; a zero wait (or a bounded source) returns at once, so
-                // idle here instead of spinning.
-                if !is_persistent || effective_timeout_ms == 0 {
+                // idle here instead of spinning.  Otherwise a persistent poll
+                // idles only the part of POLL_IDLE_MS it did not already wait,
+                // so an empty iteration takes >= POLL_IDLE_MS even if the
+                // handle returns early (e.g. a driver that stopped).
+                let idle_full = Duration::from_millis(POLL_IDLE_MS);
+                let idle = if !is_persistent || effective_timeout_ms == 0 {
+                    idle_full
+                } else {
+                    idle_full.saturating_sub(poll_started.elapsed())
+                };
+                if !idle.is_zero() {
                     tokio::select! {
                         biased;
                         _ = &mut shutdown => { tracing::info!(subscription_id, "shutdown signal received"); break; }
-                        _ = tokio::time::sleep(Duration::from_millis(POLL_IDLE_MS)) => {}
+                        _ = tokio::time::sleep(idle) => {}
                     }
                 }
                 continue;
@@ -1834,6 +1900,26 @@ impl SubscriptionRuntime {
                     "messages buffered to spool (circuit open)"
                 );
             }
+            if let Some(failure) = deferred_failure {
+                if !self
+                    .account_source_failure(
+                        &mut failures,
+                        &failure,
+                        persistent,
+                        &mut watermark,
+                        &mut pause,
+                        ctx,
+                        source_name,
+                        subscription_id,
+                        spec,
+                        &mut shutdown,
+                    )
+                    .await?
+                {
+                    break;
+                }
+                continue;
+            }
             if stopping {
                 tracing::info!(subscription_id, "shutdown signal received");
                 break;
@@ -1842,10 +1928,121 @@ impl SubscriptionRuntime {
         Ok(())
     }
 
+    /// Account for one observed source failure ([`Self::handle_poll_error`])
+    /// and, for a permanent failure under `keep_running`, shut the persistent
+    /// handle down and rebuild it.  Returns `Ok(false)` when the shutdown
+    /// signal fired (stop the loop), `Ok(true)` to keep looping.
+    #[allow(clippy::too_many_arguments)]
+    async fn account_source_failure<S>(
+        &self,
+        failures: &mut FailureTracker,
+        failure: &SourceFailure,
+        persistent: &mut Option<Arc<dyn PersistentSource>>,
+        watermark: &mut TransientWatermark,
+        pause: &mut PauseState,
+        ctx: &ExecutionContext,
+        source_name: &str,
+        subscription_id: i64,
+        spec: &ParsedSpec,
+        shutdown: &mut std::pin::Pin<&mut S>,
+    ) -> Result<bool>
+    where
+        S: std::future::Future<Output = ()>,
+    {
+        if !self
+            .handle_poll_error(
+                failures,
+                failure,
+                source_name,
+                subscription_id,
+                spec,
+                shutdown,
+            )
+            .await?
+        {
+            return Ok(false);
+        }
+        if failure.permanent && spec.on_source_failure.action == FailureAction::KeepRunning {
+            // The handle cannot recover: release it and rebuild.
+            if let Some(old) = persistent.take() {
+                let released =
+                    unless_shutdown(shutdown, shutdown_persistent(subscription_id, old.as_ref()))
+                        .await;
+                if released.is_none() {
+                    // Hand it back: the final shutdown in `run_inner`
+                    // completes the release (the crate keeps the
+                    // first caller's deadline).
+                    *persistent = Some(old);
+                    tracing::info!(subscription_id, "shutdown signal received");
+                    return Ok(false);
+                }
+            }
+            if shutdown_fired(shutdown).await {
+                tracing::info!(subscription_id, "shutdown signal received");
+                return Ok(false);
+            }
+            failures.rebuild_attempt = failures.rebuild_attempt.saturating_add(1);
+            // Re-resolve the alias credential so a rotated secret is
+            // picked up; a lookup failure is a failed rebuild.
+            let fresh_ctx;
+            let build_ctx = match spec.auth_alias.as_deref() {
+                None => ctx,
+                Some(alias) => {
+                    match unless_shutdown(shutdown, self.resolve_context(Some(alias))).await {
+                        None => {
+                            tracing::info!(subscription_id, "shutdown signal received");
+                            return Ok(false);
+                        }
+                        Some(Ok(c)) => {
+                            fresh_ctx = c;
+                            &fresh_ctx
+                        }
+                        Some(Err(e)) => {
+                            tracing::warn!(
+                                subscription_id,
+                                rebuild_attempt = failures.rebuild_attempt,
+                                error = %crate::scrub::error_for_log(e.as_ref()),
+                                "persistent source rebuild failed: credential lookup (retrying after backoff)"
+                            );
+                            return Ok(true);
+                        }
+                    }
+                }
+            };
+            match self.sources.build_persistent(
+                &spec.source_cfg,
+                build_ctx,
+                spec.persistent.clone(),
+            ) {
+                Ok(handle) => {
+                    tracing::info!(
+                        subscription_id,
+                        rebuild_attempt = failures.rebuild_attempt,
+                        "persistent source rebuilt"
+                    );
+                    *persistent = Some(handle);
+                    *watermark = TransientWatermark::default();
+                    pause.handle_paused = false;
+                    pause.apply(persistent.as_ref()).await;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        subscription_id,
+                        rebuild_attempt = failures.rebuild_attempt,
+                        error = %crate::scrub::error_for_log(e.as_ref()),
+                        "persistent source rebuild failed (retrying after backoff)"
+                    );
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Account for a source failure: count it, alert (with cooldown +
     /// optional playbook; a triggered action always alerts once per
-    /// cooldown), apply `on_source_failure.action`, and wait out the retry
-    /// delay.  Returns `Err` when the runtime must fail, `Ok(false)` when the
+    /// cooldown; nothing is emitted unless `alert.enabled`), apply
+    /// `on_source_failure.action`, and wait out the retry delay (persistent
+    /// backoff once triggered, else [`POLL_IDLE_MS`]).  Returns `Err` when the runtime must fail, `Ok(false)` when the
     /// shutdown signal fired (notifications are raced against it), `Ok(true)`
     /// to keep looping.
     async fn handle_poll_error<S>(
@@ -1940,7 +2137,9 @@ impl SubscriptionRuntime {
         }
 
         if triggered && cfg.action == FailureAction::Fail {
-            if !stopping {
+            // `.failed` is a notification like `.alert`: `alert.enabled: false`
+            // silences it too (the runtime still exits with the error).
+            if cfg.alert.enabled && !stopping {
                 // Best-effort; a shutdown meanwhile just skips the event.
                 let _ = unless_shutdown(
                     shutdown,
@@ -1963,7 +2162,9 @@ impl SubscriptionRuntime {
             return Ok(false);
         }
 
-        let delay = if triggered {
+        // Exponential backoff is persistent-only: a bounded poll source keeps
+        // its fixed retry under `keep_running`, also once triggered.
+        let delay = if triggered && spec.mode == SourceMode::Persistent {
             let d = cfg.backoff.delay(failures.backoff_attempt);
             failures.backoff_attempt = failures.backoff_attempt.saturating_add(1);
             d
@@ -2767,13 +2968,22 @@ spec:
         assert_eq!(spec.persistent.max_outstanding_messages, 10);
         assert_eq!(spec.persistent.max_messages_per_pull, 10);
 
-        // Explicitly configured higher → clamped (warn).
+        // Explicitly configured equal to the cap → accepted; the per-pull
+        // batch is still clamped to the prefetch ceiling.
         let spec = parse_spec(&yaml(&pubsub_spec(
-            "  mode: persistent\n  limits: { max_in_flight: 20 }\n  persistent: { max_outstanding_messages: 500, max_messages_per_pull: 50 }\n",
+            "  mode: persistent\n  limits: { max_in_flight: 20 }\n  persistent: { max_outstanding_messages: 20, max_messages_per_pull: 50 }\n",
         )))
         .unwrap();
         assert_eq!(spec.persistent.max_outstanding_messages, 20);
         assert_eq!(spec.persistent.max_messages_per_pull, 20);
+
+        // No max_in_flight → untouched.
+        let spec = parse_spec(&yaml(&pubsub_spec(
+            "  mode: persistent\n  persistent: { max_outstanding_messages: 500, max_messages_per_pull: 50 }\n",
+        )))
+        .unwrap();
+        assert_eq!(spec.persistent.max_outstanding_messages, 500);
+        assert_eq!(spec.persistent.max_messages_per_pull, 50);
 
         // Below the cap → untouched.
         let spec = parse_spec(&yaml(&pubsub_spec(
@@ -2782,6 +2992,59 @@ spec:
         .unwrap();
         assert_eq!(spec.persistent.max_outstanding_messages, 50);
         assert_eq!(spec.persistent.max_messages_per_pull, 25);
+    }
+
+    #[test]
+    fn parse_spec_rejects_explicit_persistent_prefetch_above_max_in_flight() {
+        for extra in [
+            "  mode: persistent\n  limits: { max_in_flight: 20 }\n  persistent: { max_outstanding_messages: 500 }\n",
+            "  runtime: { mode: persistent, persistent: { max_outstanding_messages: 21 } }\n  limits: { max_in_flight: 20 }\n",
+        ] {
+            let err = parse_spec(&yaml(&pubsub_spec(extra))).unwrap_err();
+            let msg = format!("{err}");
+            assert!(msg.contains("max_outstanding_messages"), "{msg}");
+            assert!(msg.contains("limits.max_in_flight (20)"), "{msg}");
+        }
+        let err = parse_spec(&yaml(&pubsub_spec(
+            "  mode: persistent\n  limits: { max_in_flight: 20 }\n  persistent: { max_outstanding_messages: 500 }\n",
+        )))
+        .unwrap_err();
+        assert!(format!("{err}").contains("(500)"), "{err}");
+
+        // The explicit value as written is compared, not its clamped form
+        // (20000 clamps to 10000, which would fit under 15000).
+        let err = parse_spec(&yaml(&pubsub_spec(
+            "  mode: persistent\n  limits: { max_in_flight: 15000 }\n  persistent: { max_outstanding_messages: 20000 }\n",
+        )))
+        .unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("(20000)"), "{msg}");
+        assert!(msg.contains("limits.max_in_flight (15000)"), "{msg}");
+
+        // Poll mode ignores the persistent block entirely.
+        let spec = parse_spec(&yaml(&pubsub_spec(
+            "  limits: { max_in_flight: 20 }\n  persistent: { max_outstanding_messages: 500 }\n",
+        )))
+        .unwrap();
+        assert_eq!(spec.mode, SourceMode::Poll);
+        assert_eq!(spec.persistent, PersistentConfig::default());
+    }
+
+    #[test]
+    fn source_failure_backoff_detection_for_bounded_warning() {
+        let with = yaml("on_source_failure: { backoff: { initial_ms: 100, max_ms: 200 } }\n");
+        assert!(source_failure_sets_backoff(&with));
+        let without = yaml("on_source_failure: { action: fail }\n");
+        assert!(!source_failure_sets_backoff(&without));
+        assert!(!source_failure_sets_backoff(&yaml("{}\n")));
+        // Bounded spec with a backoff block still parses (warning only).
+        let spec = parse_spec(&yaml(&format!(
+            "{}  on_source_failure: {{ backoff: {{ initial_ms: 100, max_ms: 200 }} }}\n",
+            nats_spec()
+        )))
+        .unwrap();
+        assert_eq!(spec.mode, SourceMode::Poll);
+        assert_eq!(spec.on_source_failure.backoff.initial_ms, 100);
     }
 
     #[test]
@@ -2858,15 +3121,30 @@ spec:
     #[test]
     fn on_source_failure_defaults() {
         let cfg = SourceFailureCfg::default();
-        assert_eq!(cfg.action, FailureAction::Fail);
+        assert_eq!(cfg.action, FailureAction::KeepRunning);
         assert_eq!(cfg.after_consecutive_errors, 0);
         assert_eq!(cfg.backoff.initial_ms, 500);
         assert_eq!(cfg.backoff.max_ms, 30_000);
-        assert!(cfg.alert.enabled);
+        assert!(!cfg.alert.enabled);
         assert_eq!(cfg.alert.after, 3);
         assert_eq!(cfg.alert.cooldown_secs, 300);
         assert!(cfg.alert.playbook.is_none());
         assert!(cfg.alert.execution_pool.is_none());
+    }
+
+    #[test]
+    fn on_source_failure_absent_block_keeps_running_silently() {
+        for raw in [nats_spec().to_string(), pubsub_spec("  mode: persistent\n")] {
+            let spec = parse_spec(&yaml(&raw)).unwrap();
+            assert_eq!(spec.on_source_failure.action, FailureAction::KeepRunning);
+            assert!(!spec.on_source_failure.alert.enabled);
+        }
+        // Setting only a threshold keeps the default action.
+        let spec = parse_spec(&yaml(&pubsub_spec(
+            "  on_source_failure: { after_consecutive_errors: 3 }\n",
+        )))
+        .unwrap();
+        assert_eq!(spec.on_source_failure.action, FailureAction::KeepRunning);
     }
 
     #[test]
@@ -3179,6 +3457,18 @@ spec:
         /// timeout and return empty (a persistent handle that is starting
         /// up, backing off or idle).
         Empty(SourceHealth, u64),
+        /// Set health + `stats().transient_errors`, then return this many
+        /// messages (a failed / backing-off handle draining its buffer).
+        MsgsWith(usize, SourceHealth, u64),
+        /// The driver stopped: health becomes `ShutDown` and this and every
+        /// later poll returns empty.  The fake returns at once, which is the
+        /// tools 6.6.0 path for a handle with `shut_down` set; a driver that
+        /// merely finished waits out the poll timeout instead.  Returning at
+        /// once is the stricter case for the no-spin checks.
+        ShutDown,
+        /// Like [`Step::ShutDown`], but this poll still hands out this many
+        /// buffered messages first.
+        ShutDownWith(usize),
     }
 
     fn outcome(n: usize) -> PollOutcome {
@@ -3210,6 +3500,9 @@ spec:
         health: Mutex<SourceHealth>,
         transient_errors: Mutex<u64>,
         poll_times: Mutex<Vec<tokio::time::Instant>>,
+        /// Set by [`Step::ShutDown`] / [`Step::ShutDownWith`]: polls return
+        /// empty at once (see [`Step::ShutDown`]).
+        driver_stopped: Mutex<bool>,
     }
 
     impl Script {
@@ -3222,6 +3515,7 @@ spec:
                 health: Mutex::new(SourceHealth::Connected),
                 transient_errors: Mutex::new(0),
                 poll_times: Mutex::new(Vec::new()),
+                driver_stopped: Mutex::new(false),
             }
         }
 
@@ -3234,6 +3528,9 @@ spec:
             if let Some(reason) = self.failed.lock().unwrap().clone() {
                 return Err(ToolError::Configuration(reason));
             }
+            if *self.driver_stopped.lock().unwrap() {
+                return Ok(outcome(0));
+            }
             let step = self.steps.lock().unwrap().pop_front();
             match step {
                 Some(Step::Msgs(n)) => Ok(outcome(n)),
@@ -3241,6 +3538,21 @@ spec:
                 Some(Step::Fail(reason)) => {
                     *self.failed.lock().unwrap() = Some(reason.to_string());
                     Err(ToolError::Configuration(reason.to_string()))
+                }
+                Some(Step::MsgsWith(n, health, transient)) => {
+                    *self.health.lock().unwrap() = health;
+                    *self.transient_errors.lock().unwrap() = transient;
+                    Ok(outcome(n))
+                }
+                Some(Step::ShutDown) => {
+                    *self.health.lock().unwrap() = SourceHealth::ShutDown;
+                    *self.driver_stopped.lock().unwrap() = true;
+                    Ok(outcome(0))
+                }
+                Some(Step::ShutDownWith(n)) => {
+                    *self.health.lock().unwrap() = SourceHealth::ShutDown;
+                    *self.driver_stopped.lock().unwrap() = true;
+                    Ok(outcome(n))
                 }
                 Some(Step::Empty(health, transient)) => {
                     *self.health.lock().unwrap() = health;
@@ -3587,7 +3899,9 @@ spec:
     async fn permanent_failure_under_fail_emits_and_cleans_up() {
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
-            pubsub_spec("  mode: persistent\n"),
+            pubsub_spec(
+                "  mode: persistent\n  on_source_failure: { action: fail, alert: { enabled: true } }\n",
+            ),
             log.clone(),
             &["ACTIVE"],
         ));
@@ -3626,7 +3940,7 @@ spec:
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
             pubsub_spec(
-                "  mode: persistent\n  on_source_failure: { action: keep_running, alert: { playbook: ops/alert } }\n",
+                "  mode: persistent\n  on_source_failure: { action: keep_running, alert: { enabled: true, playbook: ops/alert } }\n",
             ),
             log.clone(),
             &["ACTIVE"],
@@ -3664,11 +3978,154 @@ spec:
     }
 
     #[tokio::test(start_paused = true)]
+    async fn driver_shutdown_under_keep_running_rebuilds_without_spinning() {
+        let log = Log::default();
+        let control = Arc::new(FakeControl::new(
+            pubsub_spec(
+                "  mode: persistent\n  on_source_failure: { action: keep_running, backoff: { initial_ms: 1000, max_ms: 1000 } }\n",
+            ),
+            log.clone(),
+            &["ACTIVE"],
+        ));
+        let p1 = script("p1", &log, vec![Step::ShutDown]);
+        let factory = Arc::new(
+            FakeFactory::new(log.clone())
+                .with_persistent(p1.clone())
+                .with_persistent(script("p2", &log, vec![Step::Msgs(1)])),
+        );
+        runtime(control.clone(), factory)
+            .run_inner(after(5))
+            .await
+            .unwrap();
+        // One poll saw ShutDown (the fake returns empty at once); no busy
+        // loop on the dead handle.
+        assert_eq!(p1.poll_times.lock().unwrap().len(), 1);
+        let log = entries(&log);
+        assert_eq!(log.iter().filter(|s| *s == "build_persistent").count(), 2);
+        let p1_shutdown = index_of(&log, "p1:shutdown");
+        assert!(p1_shutdown < index_of(&log, "p2:poll"), "{log:?}");
+        assert_eq!(control.executes_of("p").len(), 1);
+        assert!(control.events_of("subscription.source.failed").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn driver_shutdown_under_fail_exits_with_error() {
+        let log = Log::default();
+        let control = Arc::new(FakeControl::new(
+            pubsub_spec("  mode: persistent\n  on_source_failure: { action: fail }\n"),
+            log.clone(),
+            &["ACTIVE"],
+        ));
+        let p1 = script("p1", &log, vec![Step::ShutDown]);
+        let factory = Arc::new(FakeFactory::new(log.clone()).with_persistent(p1.clone()));
+        let err = tokio::time::timeout(
+            Duration::from_secs(60),
+            runtime(control.clone(), factory).run_inner(std::future::pending()),
+        )
+        .await
+        .expect("must exit, not spin")
+        .unwrap_err();
+        assert!(format!("{err}").contains("permanent"), "{err}");
+        assert_eq!(p1.poll_times.lock().unwrap().len(), 1);
+        let log = entries(&log);
+        assert_eq!(log.iter().filter(|s| *s == "build_persistent").count(), 1);
+        assert!(index_of(&log, "p1:shutdown") < index_of(&log, "drain"));
+        assert!(index_of(&log, "drain") < index_of(&log, "deactivate"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn driver_shutdown_during_worker_shutdown_is_not_a_failure() {
+        let log = Log::default();
+        let control = Arc::new(FakeControl::new(
+            pubsub_spec("  mode: persistent\n  on_source_failure: { action: fail }\n"),
+            log.clone(),
+            &["ACTIVE"],
+        ));
+        let factory = Arc::new(FakeFactory::new(log.clone()).with_persistent(script(
+            "p1",
+            &log,
+            vec![Step::ShutDown],
+        )));
+        // Shutdown is pending while the poll races it, then fires before
+        // the ShutDown health is classified (worker stopping): the loop must
+        // exit normally, not fail or rebuild.
+        struct ReadyOnSecondPoll(u32);
+        impl std::future::Future for ReadyOnSecondPoll {
+            type Output = ();
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                self.0 += 1;
+                if self.0 >= 2 {
+                    std::task::Poll::Ready(())
+                } else {
+                    std::task::Poll::Pending
+                }
+            }
+        }
+        runtime(control.clone(), factory)
+            .run_inner(ReadyOnSecondPoll(0))
+            .await
+            .unwrap();
+        let log = entries(&log);
+        assert!(log.iter().any(|s| s == "p1:poll"), "{log:?}");
+        assert_eq!(log.iter().filter(|s| *s == "build_persistent").count(), 1);
+        assert!(control.events_of("subscription.source.failed").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn driver_shutdown_with_buffered_messages_during_worker_shutdown_stops_after_batch() {
+        let log = Log::default();
+        let control = Arc::new(FakeControl::new(
+            pubsub_spec("  mode: persistent\n  on_source_failure: { action: fail }\n"),
+            log.clone(),
+            &["ACTIVE"],
+        ));
+        let p1 = script("p1", &log, vec![Step::ShutDownWith(2)]);
+        let factory = Arc::new(FakeFactory::new(log.clone()).with_persistent(p1.clone()));
+        // Like the production `async {}` signal: pending while the poll races
+        // it, ready once when the ShutDown health is classified, and a panic
+        // if polled again after completing.
+        struct ReadyOnceOnSecondPoll(u32);
+        impl std::future::Future for ReadyOnceOnSecondPoll {
+            type Output = ();
+            fn poll(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<()> {
+                self.0 += 1;
+                match self.0 {
+                    1 => std::task::Poll::Pending,
+                    2 => std::task::Poll::Ready(()),
+                    _ => panic!("shutdown signal polled after completion"),
+                }
+            }
+        }
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            runtime(control.clone(), factory).run_inner(ReadyOnceOnSecondPoll(0)),
+        )
+        .await
+        .expect("must stop after the batch")
+        .unwrap();
+        // The buffered messages were dispatched, then the loop stopped
+        // without polling the dead handle again.
+        assert_eq!(control.executes_of("p").len(), 2);
+        assert_eq!(p1.poll_times.lock().unwrap().len(), 1);
+        let log = entries(&log);
+        assert_eq!(log.iter().filter(|s| *s == "build_persistent").count(), 1);
+        assert!(control.events_of("subscription.source.failed").is_empty());
+        assert!(index_of(&log, "p1:shutdown") < index_of(&log, "drain"));
+        assert!(index_of(&log, "drain") < index_of(&log, "deactivate"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn keep_running_retries_failed_rebuild_with_backoff() {
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
             pubsub_spec(
-                "  mode: persistent\n  on_source_failure: { action: keep_running, backoff: { initial_ms: 1000, max_ms: 4000 } }\n",
+                "  mode: persistent\n  on_source_failure: { action: keep_running, backoff: { initial_ms: 1000, max_ms: 4000 }, alert: { enabled: true } }\n",
             ),
             log.clone(),
             &["ACTIVE"],
@@ -3696,7 +4153,7 @@ spec:
     async fn transient_errors_alert_with_cooldown_and_dispatch_playbook() {
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
-            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p, execution_pool: work }\n  on_source_failure: { alert: { after: 2, cooldown_secs: 10, playbook: ops/alert } }\n".to_string(),
+            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p, execution_pool: work }\n  on_source_failure: { alert: { enabled: true, after: 2, cooldown_secs: 10, playbook: ops/alert } }\n".to_string(),
             log.clone(),
             &["ACTIVE"],
         ));
@@ -3739,7 +4196,7 @@ spec:
     async fn zero_cooldown_alerts_once_per_episode_and_recovers() {
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
-            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p }\n  on_source_failure: { alert: { after: 1, cooldown_secs: 0 } }\n".to_string(),
+            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p }\n  on_source_failure: { alert: { enabled: true, after: 1, cooldown_secs: 0 } }\n".to_string(),
             log.clone(),
             &["ACTIVE"],
         ));
@@ -3762,7 +4219,7 @@ spec:
     async fn repeated_transient_errors_fail_when_threshold_set() {
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
-            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p }\n  on_source_failure: { after_consecutive_errors: 3, alert: { enabled: false } }\n".to_string(),
+            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p }\n  on_source_failure: { action: fail, after_consecutive_errors: 3, alert: { enabled: false } }\n".to_string(),
             log.clone(),
             &["ACTIVE"],
         ));
@@ -3776,35 +4233,212 @@ spec:
             .await
             .unwrap_err();
         assert!(format!("{err}").contains("3 consecutive"), "{err}");
+        // Alerts disabled: no `.alert` and no `.failed`, the runtime still
+        // exits with the error after drain + deactivate.
         assert!(control.events_of("subscription.source.alert").is_empty());
-        let failed = control.events_of("subscription.source.failed");
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].context["failure_kind"], "transient");
+        assert!(control.events_of("subscription.source.failed").is_empty());
         let log = entries(&log);
         assert_eq!(log.iter().filter(|s| *s == "s:poll").count(), 3);
         assert!(index_of(&log, "drain") < index_of(&log, "deactivate"));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn transient_errors_without_threshold_keep_retrying() {
+    async fn poll_mode_default_config_emits_no_source_events() {
+        let run = |extra: &'static str| async move {
+            let log = Log::default();
+            let control = Arc::new(FakeControl::new(
+                format!("{}{extra}", nats_spec()),
+                log.clone(),
+                &["ACTIVE"],
+            ));
+            let s = script("s", &log, vec![Step::Err("e"); 8]);
+            let factory = Arc::new(FakeFactory::new(log.clone()).with_poll(s.clone()));
+            runtime(control.clone(), factory)
+                .run_inner(after(6))
+                .await
+                .unwrap();
+            let times = s.poll_times.lock().unwrap().clone();
+            (control, times)
+        };
+
+        // Default: fixed 500ms retry, keeps running, completely silent.
+        let (control, times) = run("").await;
+        assert!(times.len() > 8, "recovered and kept polling: {times:?}");
+        assert_eq!(times[1] - times[0], Duration::from_millis(500));
+        let source_events: Vec<_> = control
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type.starts_with("subscription.source."))
+            .cloned()
+            .collect();
+        assert!(source_events.is_empty(), "{source_events:?}");
+
+        // Opting in restores alert (after 3) + recovered.
+        let (control, _) = run("  on_source_failure: { alert: { enabled: true } }\n").await;
+        assert_eq!(control.events_of("subscription.source.alert").len(), 1);
+        assert_eq!(control.events_of("subscription.source.recovered").len(), 1);
+        assert!(control.events_of("subscription.source.failed").is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bounded_threshold_with_default_action_keeps_retrying() {
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
-            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p }\n".to_string(),
+            format!(
+                "{}  on_source_failure: {{ after_consecutive_errors: 2, alert: {{ enabled: true, cooldown_secs: 0 }} }}\n",
+                nats_spec()
+            ),
             log.clone(),
             &["ACTIVE"],
         ));
-        let s = script("s", &log, vec![Step::Err("e"); 4]);
+        let mut steps = vec![Step::Err("e"); 6];
+        steps.push(Step::Msgs(1));
+        let s = script("s", &log, steps);
         let factory = Arc::new(FakeFactory::new(log.clone()).with_poll(s.clone()));
         runtime(control.clone(), factory)
             .run_inner(after(5))
             .await
             .unwrap();
-        // Existing behavior: fixed 500ms retry, default alert after 3.
+        // Triggered keep_running on a bounded source: fixed 500ms retry (no
+        // exponential backoff), no exit, then the message is dispatched.
         let times = s.poll_times.lock().unwrap().clone();
-        assert_eq!(times[1] - times[0], Duration::from_millis(500));
-        assert_eq!(control.events_of("subscription.source.alert").len(), 1);
-        assert_eq!(control.events_of("subscription.source.recovered").len(), 1);
+        for w in times[..7].windows(2) {
+            assert_eq!(w[1] - w[0], Duration::from_millis(500), "{times:?}");
+        }
+        assert_eq!(control.executes_of("p").len(), 1);
+        let alerts = control.events_of("subscription.source.alert");
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].context["action"], "keep_running");
+        assert_eq!(alerts[0].context["action_triggered"], true);
         assert!(control.events_of("subscription.source.failed").is_empty());
+        assert_eq!(control.events_of("subscription.source.recovered").len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_permanent_failure_without_block_rebuilds_and_keeps_running() {
+        let log = Log::default();
+        let control = Arc::new(FakeControl::new(
+            pubsub_spec("  mode: persistent\n"),
+            log.clone(),
+            &["ACTIVE"],
+        ));
+        let factory = Arc::new(
+            FakeFactory::new(log.clone())
+                .with_persistent(script("p1", &log, vec![Step::Fail("NOT_FOUND")]))
+                .with_persistent(script("p2", &log, vec![Step::Msgs(1)])),
+        );
+        runtime(control.clone(), factory)
+            .run_inner(after(3))
+            .await
+            .unwrap();
+        let log = entries(&log);
+        assert_eq!(log.iter().filter(|s| *s == "build_persistent").count(), 2);
+        assert!(index_of(&log, "p1:shutdown") < index_of(&log, "p2:poll"));
+        assert_eq!(control.executes_of("p").len(), 1);
+        // Alerts are off by default: no event of any kind.
+        assert!(!log
+            .iter()
+            .any(|s| s.starts_with("event:subscription.source.")));
+        assert!(index_of(&log, "p2:shutdown") < index_of(&log, "drain"));
+        assert!(index_of(&log, "drain") < index_of(&log, "deactivate"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn buffered_messages_while_backing_off_are_dispatched_without_recovery() {
+        let log = Log::default();
+        let control = Arc::new(FakeControl::new(
+            pubsub_spec(
+                "  mode: persistent\n  on_source_failure: { alert: { enabled: true, after: 1 } }\n",
+            ),
+            log.clone(),
+            &["ACTIVE"],
+        ));
+        let backoff = |attempt| SourceHealth::Backoff {
+            attempt,
+            retry_in_ms: 1000,
+        };
+        let factory = Arc::new(FakeFactory::new(log.clone()).with_persistent(script(
+            "p1",
+            &log,
+            vec![
+                Step::Empty(backoff(1), 1),
+                Step::MsgsWith(2, backoff(1), 1),
+                Step::MsgsWith(1, backoff(2), 2),
+                Step::Empty(SourceHealth::Connected, 2),
+            ],
+        )));
+        runtime(control.clone(), factory)
+            .run_inner(after(6))
+            .await
+            .unwrap();
+        assert_eq!(control.executes_of("p").len(), 3, "buffer dispatched");
+        assert_eq!(control.events_of("subscription.source.alert").len(), 1);
+        let recovered = control.events_of("subscription.source.recovered");
+        assert_eq!(recovered.len(), 1, "only on Connected");
+        assert_eq!(recovered[0].context["consecutive_failures"], 2);
+        let log = entries(&log);
+        let polls: Vec<usize> = log
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| *s == "p1:poll")
+            .map(|(i, _)| i)
+            .collect();
+        let rec = index_of(&log, "event:subscription.source.recovered");
+        assert!(polls[3] < rec && rec < polls[4], "{log:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn buffered_messages_from_failed_handle_dispatch_before_fail() {
+        let log = Log::default();
+        let control = Arc::new(FakeControl::new(
+            pubsub_spec(
+                "  mode: persistent\n  on_source_failure: { action: fail, alert: { enabled: true } }\n",
+            ),
+            log.clone(),
+            &["ACTIVE"],
+        ));
+        let failed = SourceHealth::Failed {
+            reason: "PERMISSION_DENIED".into(),
+        };
+        let factory = Arc::new(FakeFactory::new(log.clone()).with_persistent(script(
+            "p1",
+            &log,
+            vec![Step::MsgsWith(2, failed, 0)],
+        )));
+        let err = runtime(control.clone(), factory)
+            .run_inner(std::future::pending())
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains("permanent"), "{err}");
+        assert_eq!(control.executes_of("p").len(), 2);
+        assert!(control
+            .events_of("subscription.source.recovered")
+            .is_empty());
+        let log = entries(&log);
+        let last_dispatch = log.iter().rposition(|s| s == "execute:p").unwrap();
+        assert!(last_dispatch < index_of(&log, "event:subscription.source.failed"));
+        assert!(index_of(&log, "p1:shutdown") < index_of(&log, "drain"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn persistent_short_timeout_idles_the_remainder() {
+        let log = Log::default();
+        let control = Arc::new(FakeControl::new(
+            pubsub_spec("  mode: persistent\n  runtime: { timeout_ms: 100 }\n"),
+            log.clone(),
+            &["ACTIVE"],
+        ));
+        let p1 = script("p1", &log, vec![]);
+        let factory = Arc::new(FakeFactory::new(log.clone()).with_persistent(p1.clone()));
+        runtime(control, factory).run_inner(after(3)).await.unwrap();
+        let times = p1.poll_times.lock().unwrap().clone();
+        assert!((5..=7).contains(&times.len()), "{} polls", times.len());
+        for w in times.windows(2) {
+            // 100ms poll wait + 400ms idle, not 100ms or 600ms.
+            assert_eq!(w[1] - w[0], Duration::from_millis(POLL_IDLE_MS));
+        }
     }
 
     #[test]
@@ -3832,9 +4466,31 @@ spec:
             classify_persistent_poll(0, &backoff(4), 4, &mut mark),
             O::Transient(3)
         );
-        // Messages close the episode whatever the health.
+        // Buffered messages from a backing-off handle are not a recovery;
+        // new attempts are still counted.
         assert_eq!(
             classify_persistent_poll(2, &backoff(4), 4, &mut mark),
+            O::Unchanged
+        );
+        assert_eq!(
+            classify_persistent_poll(2, &backoff(5), 5, &mut mark),
+            O::Transient(1)
+        );
+        // ... nor from a failed one.
+        assert_eq!(
+            classify_persistent_poll(
+                3,
+                &SourceHealth::Failed {
+                    reason: "denied".into()
+                },
+                5,
+                &mut mark
+            ),
+            O::Failed
+        );
+        // Messages from Starting / Paused close the episode.
+        assert_eq!(
+            classify_persistent_poll(1, &SourceHealth::Starting, 5, &mut mark),
             O::Recovered
         );
         assert_eq!(
@@ -3848,7 +4504,7 @@ spec:
         // A recovery between polls the worker never saw: the counter still
         // reveals the new failures although `attempt` restarted lower.
         assert_eq!(
-            classify_persistent_poll(0, &backoff(2), 6, &mut mark),
+            classify_persistent_poll(0, &backoff(2), 7, &mut mark),
             O::Transient(2)
         );
         // A counter-less handle still counts by attempt.
@@ -3875,7 +4531,7 @@ spec:
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
             pubsub_spec(
-                "  mode: persistent\n  on_source_failure: { action: keep_running, alert: { playbook: ops/alert } }\n",
+                "  mode: persistent\n  on_source_failure: { action: keep_running, alert: { enabled: true, playbook: ops/alert } }\n",
             ),
             log.clone(),
             &["ACTIVE"],
@@ -3933,7 +4589,7 @@ spec:
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
             pubsub_spec(
-                "  mode: persistent\n  on_source_failure: { alert: { after: 2, playbook: ops/alert } }\n",
+                "  mode: persistent\n  on_source_failure: { alert: { enabled: true, after: 2, playbook: ops/alert } }\n",
             ),
             log.clone(),
             &["ACTIVE"],
@@ -3990,7 +4646,7 @@ spec:
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
             pubsub_spec(
-                "  mode: persistent\n  on_source_failure: { after_consecutive_errors: 2 }\n",
+                "  mode: persistent\n  on_source_failure: { action: fail, after_consecutive_errors: 2, alert: { enabled: true } }\n",
             ),
             log.clone(),
             &["ACTIVE"],
@@ -4024,7 +4680,7 @@ spec:
         let control = Arc::new(
             FakeControl::new(
                 pubsub_spec(
-                    "  mode: persistent\n  auth: pubsub_cred\n  on_source_failure: { action: keep_running }\n",
+                    "  mode: persistent\n  auth: pubsub_cred\n  on_source_failure: { action: keep_running, alert: { enabled: true } }\n",
                 ),
                 log.clone(),
                 &["ACTIVE"],
@@ -4084,7 +4740,7 @@ spec:
     async fn terminal_failure_alerts_even_below_alert_after() {
         let log = Log::default();
         let control = Arc::new(FakeControl::new(
-            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p }\n  on_source_failure: { action: fail, after_consecutive_errors: 1, alert: { playbook: ops/alert } }\n".to_string(),
+            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p }\n  on_source_failure: { action: fail, after_consecutive_errors: 1, alert: { enabled: true, playbook: ops/alert } }\n".to_string(),
             log.clone(),
             &["ACTIVE"],
         ));
@@ -4115,7 +4771,7 @@ spec:
         // keep_running: a hung alert event/playbook is abandoned at shutdown.
         let log = Log::default();
         let mut control = FakeControl::new(
-            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p }\n  on_source_failure: { alert: { after: 1, playbook: ops/alert } }\n".to_string(),
+            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p }\n  on_source_failure: { alert: { enabled: true, after: 1, playbook: ops/alert } }\n".to_string(),
             log.clone(),
             &["ACTIVE"],
         );
@@ -4139,7 +4795,9 @@ spec:
         // runtime still exits with the source error.
         let log = Log::default();
         let mut control = FakeControl::new(
-            pubsub_spec("  mode: persistent\n"),
+            pubsub_spec(
+                "  mode: persistent\n  on_source_failure: { action: fail, alert: { enabled: true } }\n",
+            ),
             log.clone(),
             &["ACTIVE"],
         );
