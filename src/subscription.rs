@@ -19,6 +19,12 @@
 //! resolve per-message redirect / pool / idempotency / content / W3C-trace
 //! directives before dispatch.
 //!
+//! Pub/Sub subscriptions may opt into the persistent source from
+//! noetl-tools 6.6.0 (`mode: persistent`, [noetl/tools#143](https://github.com/noetl/tools/issues/143)).
+//! The default remains the bounded poll (`build_source`). The runtime poll
+//! cap is [`SUBSCRIPTION_POLL_TIMEOUT_MAX_MS`] (10s), raised from the
+//! previous 5s tools cap.
+//!
 //! Crucially the runtime **does not execute playbook logic** and **never
 //! touches `noetl.*` tables** — it calls the server API
 //! (`agents/rules/data-access-boundary.md`).  It is an ingress producer; the
@@ -45,9 +51,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use noetl_tools::spool::SpoolSpec;
 use noetl_tools::tools::source::{
-    AckMode, DirectiveSpec, DispatchPlan, PollOptions, PolledMessage,
+    clamp_batch, AckMode, DirectiveSpec, DispatchPlan, PersistentConfig, PersistentSource,
+    PollOptions, PolledMessage, ShutdownMode, SourceClient, POLL_TIMEOUT_DEFAULT_MS,
+    POLL_TIMEOUT_MAX_MS,
 };
-use noetl_tools::tools::{build_source, SubscriptionConfig};
+use noetl_tools::tools::{build_persistent_source, build_source, SubscriptionConfig};
 use noetl_tools::ExecutionContext;
 
 use crate::client::ControlPlaneClient;
@@ -62,6 +70,19 @@ const POLL_IDLE_MS: u64 = 500;
 /// How often the loop re-reads the subscription's lifecycle state to honor
 /// pause/resume/drain without a server round-trip per message.
 const STATE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// Previous poll cap: `noetl_tools::tools::source::POLL_TIMEOUT_MAX_MS`.
+pub const SUBSCRIPTION_POLL_TIMEOUT_CAP_BEFORE_MS: u64 = POLL_TIMEOUT_MAX_MS;
+/// Raised subscription-runtime poll cap ([noetl/tools#143] item 4).
+///
+/// Neither the issue nor the 6.6.0 docs name a new value. noetl/tools#57
+/// recorded `timeout_ms: 10000` as the live Pub/Sub remedy, and item 4 asked
+/// to raise the cap if the 5.5s pull budget proved too short. 10s is that
+/// recorded window.
+///
+/// [noetl/tools#143]: https://github.com/noetl/tools/issues/143
+pub const SUBSCRIPTION_POLL_TIMEOUT_MAX_MS: u64 = 10_000;
+/// Persistent-source shutdown grace, matching the 6.6.0 docs example.
+const PERSISTENT_SHUTDOWN_WITHIN: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------
 // Parsed spec
@@ -89,6 +110,10 @@ pub struct ParsedSpec {
     pub batch: u32,
     /// Poll wait.
     pub timeout_ms: Option<u64>,
+    /// Source runtime: bounded poll (default) or opt-in persistent Pub/Sub.
+    pub mode: SourceMode,
+    /// Persistent-source flow-control / lease policy. Ignored in poll mode.
+    pub persistent: PersistentConfig,
     /// Dispatch a drained batch via `POST /api/execute/batch` instead of one
     /// HTTP round-trip per message (noetl/ai-meta#90 Phase 7, RFC §10 OQ12).
     /// Default off — the per-message path stays the live-proven default.
@@ -124,6 +149,94 @@ pub struct LimitsCfg {
 /// Default dedup window when `dedup.enabled` is set without a `window_secs`.
 const DEFAULT_DEDUP_WINDOW_SECS: u64 = 300;
 
+/// How the continuous runtime holds the source open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceMode {
+    /// Bounded `build_source` + `poll` loop. Today's default.
+    Poll,
+    /// Opt-in `build_persistent_source` (`mode: persistent`). Pub/Sub only.
+    Persistent,
+}
+
+impl SourceMode {
+    fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "poll" => Ok(Self::Poll),
+            "persistent" => Ok(Self::Persistent),
+            other => {
+                anyhow::bail!("subscription mode must be 'poll' or 'persistent' (got '{other}')")
+            }
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Poll => "poll",
+            Self::Persistent => "persistent",
+        }
+    }
+}
+
+/// Read `mode: persistent` from `spec.mode` or `spec.runtime.mode`.
+/// Absent → [`SourceMode::Poll`]. Both set and unequal is an error.
+fn parse_source_mode(spec: &serde_yaml::Value) -> Result<SourceMode> {
+    let from_spec = spec.get("mode").and_then(|v| v.as_str());
+    let from_runtime = spec
+        .get("runtime")
+        .and_then(|r| r.get("mode"))
+        .and_then(|v| v.as_str());
+    match (from_spec, from_runtime) {
+        (Some(a), Some(b)) if a != b => {
+            anyhow::bail!("subscription spec.mode '{a}' disagrees with runtime.mode '{b}'")
+        }
+        (Some(raw), _) | (None, Some(raw)) => SourceMode::parse(raw),
+        (None, None) => Ok(SourceMode::Poll),
+    }
+}
+
+/// Optional persistent-source policy from `spec.persistent` or
+/// `spec.runtime.persistent`. Absent → [`PersistentConfig::default`].
+fn parse_persistent_config(spec: &serde_yaml::Value) -> Result<PersistentConfig> {
+    let block = spec
+        .get("persistent")
+        .or_else(|| spec.get("runtime").and_then(|r| r.get("persistent")));
+    match block {
+        Some(v) => {
+            let json = serde_json::to_value(v)
+                .context("subscription 'persistent' block is not serializable")?;
+            serde_json::from_value(json)
+                .context("subscription 'persistent' block is not a valid PersistentConfig")
+        }
+        None => Ok(PersistentConfig::default()),
+    }
+}
+
+/// Build the runtime [`PollOptions`] with the raised subscription poll cap.
+///
+/// Unset `timeout_ms` still defaults to [`POLL_TIMEOUT_DEFAULT_MS`] (1s),
+/// matching [`PollOptions::new`]. Values above
+/// [`SUBSCRIPTION_POLL_TIMEOUT_MAX_MS`] are clamped. This constructs
+/// [`PollOptions`] directly so the 5s `PollOptions::new` clamp does not
+/// undo the raised cap. Pub/Sub's own `poll` still applies
+/// `POLL_TIMEOUT_MAX_MS` inside noetl-tools 6.6.0.
+pub fn subscription_poll_options(batch: u32, timeout_ms: Option<u64>) -> PollOptions {
+    let requested = timeout_ms.unwrap_or(POLL_TIMEOUT_DEFAULT_MS);
+    let timeout_ms = requested.min(SUBSCRIPTION_POLL_TIMEOUT_MAX_MS);
+    if requested > SUBSCRIPTION_POLL_TIMEOUT_MAX_MS {
+        tracing::warn!(
+            requested_timeout_ms = requested,
+            effective_timeout_ms = timeout_ms,
+            cap_ms = SUBSCRIPTION_POLL_TIMEOUT_MAX_MS,
+            "subscription poll timeout truncated to the raised cap"
+        );
+    }
+    PollOptions {
+        batch: clamp_batch(Some(batch)),
+        timeout_ms,
+        ack: AckMode::OnSuccess,
+    }
+}
+
 /// Parse a `kind: Subscription` catalog YAML into the runtime's [`ParsedSpec`].
 pub fn parse_spec(yaml: &serde_yaml::Value) -> Result<ParsedSpec> {
     let spec = yaml
@@ -154,6 +267,7 @@ pub fn parse_spec(yaml: &serde_yaml::Value) -> Result<ParsedSpec> {
         "stream",
         "consumer",
         "subscription",
+        "project",
         "endpoint",
         "topic",
         "group",
@@ -177,6 +291,12 @@ pub fn parse_spec(yaml: &serde_yaml::Value) -> Result<ParsedSpec> {
     let timeout_ms = runtime
         .and_then(|r| r.get("timeout_ms"))
         .and_then(|v| v.as_u64());
+
+    let mode = parse_source_mode(spec)?;
+    if mode == SourceMode::Persistent && source != "pubsub" {
+        anyhow::bail!("mode: persistent is only supported for source: pubsub (got '{source}')");
+    }
+    let persistent = parse_persistent_config(spec)?;
 
     let source_cfg: SubscriptionConfig = serde_json::from_value(serde_json::Value::Object(cfg))
         .context("subscription spec did not yield a valid source config")?;
@@ -275,6 +395,8 @@ pub fn parse_spec(yaml: &serde_yaml::Value) -> Result<ParsedSpec> {
         spool,
         batch,
         timeout_ms,
+        mode,
+        persistent,
         batch_dispatch,
         batch_max,
         dedup,
@@ -426,8 +548,28 @@ impl SubscriptionRuntime {
                 Err(e) => return Err(e).with_context(|| format!("resolve credential '{alias}'")),
             }
         }
-        let source = build_source(&spec.source_cfg, &ctx)
-            .map_err(|e| anyhow::anyhow!("build source: {e}"))?;
+        let poll_source = match spec.mode {
+            SourceMode::Poll => Some(
+                build_source(&spec.source_cfg, &ctx)
+                    .map_err(|e| anyhow::anyhow!("build source: {e}"))?,
+            ),
+            SourceMode::Persistent => None,
+        };
+        let persistent = match spec.mode {
+            SourceMode::Persistent => Some(
+                build_persistent_source(&spec.source_cfg, &ctx, spec.persistent.clone())
+                    .map_err(|e| anyhow::anyhow!("build persistent source: {e}"))?,
+            ),
+            SourceMode::Poll => None,
+        };
+        let source: &dyn SourceClient = if let Some(handle) = persistent.as_ref() {
+            handle.as_source_client()
+        } else {
+            poll_source
+                .as_ref()
+                .expect("poll mode builds a bounded source")
+                .as_ref()
+        };
         let source_name = source.source_name();
 
         // 3. Register + activate the subscription (event-logged server-side).
@@ -452,6 +594,8 @@ impl SubscriptionRuntime {
             playbook = %spec.default_playbook,
             pool = spec.default_pool.as_deref().unwrap_or("(default)"),
             batch = spec.batch,
+            mode = spec.mode.as_str(),
+            poll_timeout_cap_ms = SUBSCRIPTION_POLL_TIMEOUT_MAX_MS,
             "Subscription runtime activated"
         );
 
@@ -487,7 +631,8 @@ impl SubscriptionRuntime {
         // 4. The loop.
         let result = self
             .run_loop(
-                &*source,
+                source,
+                persistent.as_deref(),
                 source_name,
                 subscription_id,
                 &spec,
@@ -495,6 +640,18 @@ impl SubscriptionRuntime {
                 shutdown,
             )
             .await;
+
+        if let Some(handle) = persistent.as_ref() {
+            let report = handle
+                .shutdown(ShutdownMode::NackBuffered, PERSISTENT_SHUTDOWN_WITHIN)
+                .await;
+            tracing::info!(
+                subscription_id,
+                nacked_buffered = report.nacked_buffered,
+                timed_out = report.timed_out,
+                "persistent source shutdown"
+            );
+        }
 
         // 5. Drain + deactivate on the way out (best-effort).
         if let Err(e) = self
@@ -519,7 +676,8 @@ impl SubscriptionRuntime {
     #[allow(clippy::too_many_arguments)]
     async fn run_loop<F>(
         &self,
-        source: &dyn noetl_tools::tools::source::SourceClient,
+        source: &dyn SourceClient,
+        persistent: Option<&dyn PersistentSource>,
         source_name: &str,
         subscription_id: i64,
         spec: &ParsedSpec,
@@ -563,6 +721,9 @@ impl SubscriptionRuntime {
                         "PAUSED" => {
                             if !paused {
                                 tracing::info!(subscription_id, "subscription paused");
+                                if let Some(handle) = persistent {
+                                    handle.pause().await;
+                                }
                             }
                             paused = true;
                         }
@@ -573,6 +734,9 @@ impl SubscriptionRuntime {
                         _ => {
                             if paused {
                                 tracing::info!(subscription_id, "subscription resumed");
+                                if let Some(handle) = persistent {
+                                    handle.resume().await;
+                                }
                             }
                             paused = false;
                         }
@@ -656,7 +820,7 @@ impl SubscriptionRuntime {
                     batch
                 }
             };
-            let opts = PollOptions::new(Some(fetch_batch), spec.timeout_ms, AckMode::OnSuccess);
+            let opts = subscription_poll_options(fetch_batch, spec.timeout_ms);
 
             // One bounded drain, racing the shutdown signal so a `poll`
             // waiting out its `timeout_ms` doesn't delay shutdown.
@@ -1104,6 +1268,7 @@ spec:
         assert_eq!(spec.batch, 50);
         assert_eq!(spec.timeout_ms, Some(3000));
         assert_eq!(spec.source_cfg.stream.as_deref(), Some("ORDERS"));
+        assert_eq!(spec.mode, SourceMode::Poll);
     }
 
     #[test]
@@ -1330,5 +1495,195 @@ spec:
         let plan = spec.directives.resolve(&m.headers);
         assert_eq!(plan.playbook_override.as_deref(), Some("domain/fraud"));
         assert_eq!(plan.execution_pool_override.as_deref(), Some("priority"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Persistent mode + raised poll cap (noetl/tools#143 item 4)
+    // -----------------------------------------------------------------------
+
+    fn nats_spec() -> &'static str {
+        "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  dispatch: { playbook: p }\n"
+    }
+
+    fn pubsub_spec(extra: &str) -> String {
+        format!(
+            "kind: Subscription\nspec:\n  source: pubsub\n  project: demo\n  subscription: orders\n  dispatch: {{ playbook: p }}\n{extra}"
+        )
+    }
+
+    #[test]
+    fn parse_spec_defaults_to_poll_mode() {
+        let spec = parse_spec(&yaml(nats_spec())).unwrap();
+        assert_eq!(spec.mode, SourceMode::Poll);
+        assert_eq!(spec.persistent, PersistentConfig::default());
+    }
+
+    #[test]
+    fn parse_spec_reads_mode_persistent() {
+        let spec = parse_spec(&yaml(&pubsub_spec("  mode: persistent\n"))).unwrap();
+        assert_eq!(spec.mode, SourceMode::Persistent);
+        assert_eq!(spec.source_cfg.source, "pubsub");
+        assert_eq!(spec.source_cfg.project.as_deref(), Some("demo"));
+        assert_eq!(spec.source_cfg.subscription.as_deref(), Some("orders"));
+    }
+
+    #[test]
+    fn parse_spec_reads_runtime_mode_persistent() {
+        let spec = parse_spec(&yaml(&pubsub_spec(
+            "  runtime: { mode: persistent, batch: 10 }\n",
+        )))
+        .unwrap();
+        assert_eq!(spec.mode, SourceMode::Persistent);
+        assert_eq!(spec.batch, 10);
+    }
+
+    #[test]
+    fn parse_spec_rejects_persistent_on_non_pubsub() {
+        let err = parse_spec(&yaml(
+            "kind: Subscription\nspec:\n  source: nats\n  stream: S\n  consumer: C\n  mode: persistent\n  dispatch: { playbook: p }\n",
+        ))
+        .unwrap_err();
+        assert!(format!("{err}").contains("mode: persistent"));
+    }
+
+    #[test]
+    fn parse_spec_rejects_unknown_mode() {
+        let err = parse_spec(&yaml(&pubsub_spec("  mode: streaming\n"))).unwrap_err();
+        assert!(format!("{err}").contains("poll"));
+    }
+
+    #[test]
+    fn parse_spec_rejects_disagreeing_mode_fields() {
+        let err = parse_spec(&yaml(&pubsub_spec(
+            "  mode: persistent\n  runtime: { mode: poll }\n",
+        )))
+        .unwrap_err();
+        assert!(format!("{err}").contains("disagrees"));
+    }
+
+    #[test]
+    fn parse_spec_reads_persistent_config_block() {
+        let spec = parse_spec(&yaml(&pubsub_spec(
+            "  mode: persistent\n  persistent: { max_outstanding_messages: 25 }\n",
+        )))
+        .unwrap();
+        assert_eq!(spec.persistent.max_outstanding_messages, 25);
+    }
+
+    #[test]
+    fn poll_mode_without_mode_keeps_build_source_path() {
+        let spec = parse_spec(&yaml(
+            r#"
+kind: Subscription
+spec:
+  source: nats
+  stream: ORDERS
+  consumer: orders-drain
+  runtime: { batch: 50, timeout_ms: 3000 }
+  dispatch: { playbook: domain/process_order }
+"#,
+        ))
+        .unwrap();
+        assert_eq!(spec.mode, SourceMode::Poll);
+        // Default poll mode still constructs the bounded source. A dummy
+        // URL is enough: build_source does not connect.
+        let mut cfg = spec.source_cfg.clone();
+        cfg.url = Some("nats://127.0.0.1:4222".to_string());
+        let source = build_source(&cfg, &ExecutionContext::default())
+            .expect("default poll mode still builds via build_source");
+        assert_eq!(source.source_name(), "nats");
+        let today = PollOptions::new(Some(spec.batch), spec.timeout_ms, AckMode::OnSuccess);
+        let raised = subscription_poll_options(spec.batch, spec.timeout_ms);
+        assert_eq!(today.timeout_ms, 3000);
+        assert_eq!(raised.timeout_ms, 3000);
+        assert_eq!(today.batch, raised.batch);
+        assert_eq!(raised.ack, AckMode::OnSuccess);
+    }
+
+    #[test]
+    fn default_poll_timeout_stays_one_second() {
+        let spec = parse_spec(&yaml(nats_spec())).unwrap();
+        assert!(spec.timeout_ms.is_none());
+        let opts = subscription_poll_options(spec.batch, spec.timeout_ms);
+        assert_eq!(opts.timeout_ms, POLL_TIMEOUT_DEFAULT_MS);
+        assert_eq!(
+            PollOptions::new(Some(spec.batch), spec.timeout_ms, AckMode::OnSuccess).timeout_ms,
+            POLL_TIMEOUT_DEFAULT_MS
+        );
+    }
+
+    #[test]
+    fn poll_cap_raised_from_five_seconds_to_ten() {
+        assert_eq!(SUBSCRIPTION_POLL_TIMEOUT_CAP_BEFORE_MS, 5_000);
+        assert_eq!(POLL_TIMEOUT_MAX_MS, 5_000);
+        assert_eq!(SUBSCRIPTION_POLL_TIMEOUT_MAX_MS, 10_000);
+
+        // Today's PollOptions::new still clamps to the tools 5s cap.
+        assert_eq!(
+            PollOptions::new(Some(10), Some(10_000), AckMode::OnSuccess).timeout_ms,
+            POLL_TIMEOUT_MAX_MS
+        );
+
+        // The runtime now honours the live 10s window from noetl/tools#57.
+        assert_eq!(
+            subscription_poll_options(10, Some(10_000)).timeout_ms,
+            10_000
+        );
+        assert_eq!(subscription_poll_options(10, Some(7_500)).timeout_ms, 7_500);
+        assert_eq!(
+            subscription_poll_options(10, Some(20_000)).timeout_ms,
+            SUBSCRIPTION_POLL_TIMEOUT_MAX_MS
+        );
+        // Values at or below the old cap are unchanged.
+        assert_eq!(subscription_poll_options(10, Some(5_000)).timeout_ms, 5_000);
+        assert_eq!(subscription_poll_options(10, Some(3_000)).timeout_ms, 3_000);
+    }
+
+    #[tokio::test]
+    async fn persistent_mode_builds_persistent_source() {
+        let spec = parse_spec(&yaml(&pubsub_spec("  mode: persistent\n"))).unwrap();
+        assert_eq!(spec.mode, SourceMode::Persistent);
+        let handle = build_persistent_source(
+            &spec.source_cfg,
+            &ExecutionContext::default(),
+            spec.persistent.clone(),
+        )
+        .expect("mode: persistent builds the 6.6.0 persistent source");
+        assert_eq!(handle.source_name(), "pubsub");
+        assert_eq!(handle.as_source_client().source_name(), "pubsub");
+        let report = handle
+            .shutdown(ShutdownMode::NackBuffered, Duration::from_secs(2))
+            .await;
+        assert!(!report.timed_out);
+    }
+
+    #[tokio::test]
+    async fn persistent_poll_uses_raised_cap_in_options() {
+        let spec = parse_spec(&yaml(&pubsub_spec(
+            "  mode: persistent\n  runtime: { timeout_ms: 10000 }\n",
+        )))
+        .unwrap();
+        let opts = subscription_poll_options(spec.batch, spec.timeout_ms);
+        assert_eq!(opts.timeout_ms, SUBSCRIPTION_POLL_TIMEOUT_MAX_MS);
+        let handle = build_persistent_source(
+            &spec.source_cfg,
+            &ExecutionContext::default(),
+            spec.persistent.clone(),
+        )
+        .unwrap();
+        // noetl-tools 6.6.0 still waits at most POLL_TIMEOUT_MAX_MS on the
+        // local buffer; an empty poll with a short timeout returns quickly.
+        let short = PollOptions {
+            timeout_ms: 50,
+            ..opts
+        };
+        let outcome = handle
+            .poll(&short)
+            .await
+            .expect("persistent poll drains the local buffer");
+        assert_eq!(outcome.count(), 0);
+        handle
+            .shutdown(ShutdownMode::NackBuffered, Duration::from_secs(2))
+            .await;
     }
 }
