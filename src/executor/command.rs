@@ -7668,6 +7668,226 @@ mod tests {
         );
     }
 
+    /// Loopback catalog for `GET /api/internal/plugins/{*path}`. The first
+    /// `fail_times` resolves return `fail_status`; later resolves serve the
+    /// echo module with an ETag. Hits count catalog GETs, including retries.
+    #[cfg(feature = "wasm-plugin")]
+    async fn spawn_catalog_status_then_echo(
+        fail_status: AxumStatus,
+        fail_times: u32,
+    ) -> (String, Arc<std::sync::atomic::AtomicU32>) {
+        use axum::http::header;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let hits = Arc::new(AtomicU32::new(0));
+        let recorded = hits.clone();
+        let body = crate::plugin::ECHO_PLUGIN_WAT.as_bytes().to_vec();
+        let app = Router::new().route(
+            "/api/internal/plugins/{*path}",
+            get(move |Path(_path): Path<String>| {
+                let recorded = recorded.clone();
+                let body = body.clone();
+                async move {
+                    let n = recorded.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n <= fail_times {
+                        return fail_status.into_response();
+                    }
+                    ([(header::ETAG, "\"sha-e\"")], body).into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("axum serve");
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    /// Dispatch a wasm step through the production HTTP catalog source.
+    /// `CommandExecutor::new` points [`crate::plugin::WasmDispatcher::http`]
+    /// at `server`, so resolve is `HttpPluginSource::resolve`.
+    #[cfg(feature = "wasm-plugin")]
+    async fn run_http_catalog_wasm(
+        retry: Option<serde_json::Value>,
+        server: &str,
+    ) -> (
+        Result<noetl_tools::result::ToolResult, noetl_tools::error::ToolError>,
+        u64,
+    ) {
+        static NEXT_CACHE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let cache_ns = format!(
+            "wkr-test-wasm-http-catalog-{}",
+            NEXT_CACHE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let executor = CommandExecutor::new(
+            ControlPlaneClient::new(server),
+            "worker-test".to_string(),
+            server.to_string(),
+            Arc::new(SnowflakeGen::with_node_and_epoch(1, 0)),
+            test_cache(&cache_ns),
+            crate::state_builder::BuilderMode::Off,
+            crate::state_builder::SharedWalIndex::new(crate::state_builder::WalEventIndex::new()),
+            "nats://localhost:4222".to_string(),
+        );
+        let config = wasm_retry_config(retry);
+        let command = wasm_retry_command();
+        let client = ControlPlaneClient::new(server);
+        let result = executor
+            .dispatch_wasm_with_retry(&config, &command, &client)
+            .await;
+        let guest = executor.wasm_dispatcher.lock().await.guest_invocations();
+        (result, guest)
+    }
+
+    /// Catalog HTTP 408 is `Configuration` and is not retried. Listing
+    /// `http` or `timeout` in `retry_on`, or adding 408 to `retry_on_status`,
+    /// does not change that.
+    #[cfg(feature = "wasm-plugin")]
+    #[tokio::test]
+    async fn wasm_catalog_408_is_configuration_and_is_not_retried() {
+        use std::sync::atomic::Ordering;
+
+        let cases = [
+            serde_json::json!({
+                "max_retries": 3,
+                "initial_delay_ms": 0
+            }),
+            serde_json::json!({
+                "max_retries": 3,
+                "retry_on": ["http"],
+                "initial_delay_ms": 0
+            }),
+            serde_json::json!({
+                "max_retries": 3,
+                "retry_on": ["timeout"],
+                "initial_delay_ms": 0
+            }),
+            serde_json::json!({
+                "max_retries": 3,
+                "retry_on_status": [408],
+                "initial_delay_ms": 0
+            }),
+            serde_json::json!({
+                "max_retries": 3,
+                "retry_on_status": [408, 429, 502, 503, 504],
+                "initial_delay_ms": 0
+            }),
+        ];
+
+        for retry in cases {
+            let (server, hits) =
+                spawn_catalog_status_then_echo(AxumStatus::REQUEST_TIMEOUT, 8).await;
+            let (result, guest) = run_http_catalog_wasm(Some(retry.clone()), &server).await;
+            let err = result.expect_err("catalog 408 is terminal");
+            assert!(
+                matches!(err, noetl_tools::error::ToolError::Configuration(_)),
+                "catalog 408 must be Configuration, got {err} for retry {retry}"
+            );
+            let text = err.to_string();
+            assert!(text.contains("408"), "{text}");
+            assert_eq!(guest, 0, "a terminal catalog status never starts the guest");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "408 is not fetched again for retry {retry}"
+            );
+        }
+    }
+
+    /// Catalog HTTP 501 and 505 sit in `500..600`, become `Http`, and retry
+    /// when `retry_on` is absent or lists `http`, `connection`, or
+    /// `connection_error`. A filter of only `timeout` or only `io` does not
+    /// retry them. `retry_on_status: []` does not stop the catalog path.
+    #[cfg(feature = "wasm-plugin")]
+    #[tokio::test]
+    async fn wasm_catalog_501_and_505_are_http_and_follow_the_http_filters() {
+        use std::sync::atomic::Ordering;
+
+        let retry_cases = [
+            serde_json::json!({
+                "max_retries": 2,
+                "initial_delay_ms": 0
+            }),
+            serde_json::json!({
+                "max_retries": 2,
+                "retry_on": ["http"],
+                "initial_delay_ms": 0
+            }),
+            serde_json::json!({
+                "max_retries": 2,
+                "retry_on": ["connection"],
+                "initial_delay_ms": 0
+            }),
+            serde_json::json!({
+                "max_retries": 2,
+                "retry_on": ["connection_error"],
+                "initial_delay_ms": 0
+            }),
+            serde_json::json!({
+                "max_retries": 2,
+                "retry_on_status": [],
+                "initial_delay_ms": 0
+            }),
+        ];
+        let no_retry_cases = [
+            serde_json::json!({
+                "max_retries": 3,
+                "retry_on": ["timeout"],
+                "initial_delay_ms": 0
+            }),
+            serde_json::json!({
+                "max_retries": 3,
+                "retry_on": ["io"],
+                "initial_delay_ms": 0
+            }),
+        ];
+
+        for status in [
+            AxumStatus::NOT_IMPLEMENTED,
+            AxumStatus::HTTP_VERSION_NOT_SUPPORTED,
+        ] {
+            let code = status.as_u16();
+            for retry in &retry_cases {
+                let (server, hits) = spawn_catalog_status_then_echo(status, 1).await;
+                let (result, guest) = run_http_catalog_wasm(Some(retry.clone()), &server).await;
+                let result = result.unwrap_or_else(|err| {
+                    panic!("catalog {code} must be retried for retry {retry}, got {err}")
+                });
+                assert!(
+                    result.is_success(),
+                    "catalog {code} retry must succeed for retry {retry}"
+                );
+                assert_eq!(guest, 1, "guest runs on the successful fetch of {code}");
+                assert_eq!(
+                    hits.load(Ordering::SeqCst),
+                    2,
+                    "catalog {code} then the module, retry {retry}"
+                );
+            }
+
+            for retry in &no_retry_cases {
+                let (server, hits) = spawn_catalog_status_then_echo(status, 8).await;
+                let (result, guest) = run_http_catalog_wasm(Some(retry.clone()), &server).await;
+                let err = result.expect_err("timeout/io filters do not retry catalog 5xx");
+                assert!(
+                    matches!(err, noetl_tools::error::ToolError::Http(_)),
+                    "catalog {code} must be Http, got {err} for retry {retry}"
+                );
+                let text = err.to_string();
+                assert!(text.contains(&code.to_string()), "{text}");
+                assert_eq!(guest, 0, "a filtered catalog {code} never starts the guest");
+                assert_eq!(
+                    hits.load(Ordering::SeqCst),
+                    1,
+                    "catalog {code} is not fetched again for retry {retry}"
+                );
+            }
+        }
+    }
+
     use noetl_arrow_cache::CacheConfig;
     use tokio::net::TcpListener;
 
