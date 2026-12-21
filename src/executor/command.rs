@@ -103,9 +103,13 @@ pub(crate) const MAX_PREDISPATCH_ATTEMPTS: u32 = 3;
 /// Secret before mounting it is visible without logging a credential.
 ///
 /// An entry that is not an ASCII env-var name (`^[A-Za-z_][A-Za-z0-9_]*$`)
-/// is skipped before any lookup. Its text is not retained and is not
-/// logged: a warning carries only how many such entries there were, so a
-/// secret pasted into the allow-list cannot land in the startup log.
+/// is skipped before any lookup. That check is shape-based protection
+/// against accidentally pasting a shaped secret such as `KEY=VALUE`, a
+/// JWT, or a hyphenated token. It is not a guarantee against a secret
+/// whose format happens to be a valid identifier, such as `ghp_...` or
+/// `AKIA...`. Its text is not retained and is not logged: a warning
+/// carries only how many such entries there were, so a secret pasted
+/// into the allow-list cannot land in the startup log.
 pub(crate) fn load_keychain_env_allowlist(
     internal_token: Option<&InternalApiToken>,
 ) -> HashMap<String, String> {
@@ -189,6 +193,11 @@ pub(crate) fn resolve_keychain_env_allowlist(
 
 /// ASCII POSIX env-var name: first byte a letter or `_`, the rest
 /// letters, digits, or `_`.
+///
+/// Used as a shape check on `NOETL_KEYCHAIN_ENV_VARS` entries so a pasted
+/// `KEY=VALUE`, JWT, or hyphenated token is rejected before lookup. A
+/// secret that happens to match this identifier shape (`ghp_...`,
+/// `AKIA...`) still passes.
 fn is_env_var_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     match bytes.next() {

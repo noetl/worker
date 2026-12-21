@@ -528,9 +528,14 @@ mod tests {
     }
 
     /// The token is in the child's *initial* environment, which is the block
-    /// `/proc/self/environ` reads. `setenv` during file hydration must not
-    /// leave that original value behind, and `load_and_scrub` must not leave
-    /// the file value behind either.
+    /// `/proc/self/environ` reads. During a dual-run, `hydrate` must zero the
+    /// original env value in that block before `setenv`; `setenv` then hangs a
+    /// heap copy of the file value off the `environ` slot, so the file value
+    /// itself never occupies the initial block. `load_and_scrub` zeroes
+    /// whatever `getenv` currently points at (the initial env value, or that
+    /// heap copy) and then `remove_var`s the name. The `!contains(file_secret)`
+    /// check is a sanity assertion that the heap file value did not leak into
+    /// `/proc/self/environ`; it is not a test of stack scrubbing.
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_proc_environ_drops_the_initial_token() {
