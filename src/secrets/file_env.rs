@@ -83,8 +83,9 @@ pub fn decide(file_var: Option<&str>, file_contents: Option<&str>) -> Source {
 /// process environment so later readers see the file value. On Unix it
 /// first zeroes the current value through the `getenv` pointer: `setenv`
 /// replaces that pointer with a heap copy and would otherwise leave the
-/// previous bytes in the initial environment block. `load_and_scrub` later
-/// zeroes whatever `getenv` then points at and `remove_var`s the name.
+/// previous bytes in the initial environment block. On Unix
+/// (`#[cfg(unix)]`), `load_and_scrub` later zeroes whatever `getenv` then
+/// points at and `remove_var`s the name.
 ///
 /// # Safety
 ///
@@ -95,11 +96,12 @@ pub fn decide(file_var: Option<&str>, file_contents: Option<&str>) -> Source {
 /// while the process is still single-threaded: no other thread may be in
 /// `getenv` / `setenv` / `putenv`. This MUST run at the very top of `main`,
 /// before any thread is spawned. [`super::internal_token::load_and_scrub`]
-/// then zeroes the current value again and takes the name back out of the
-/// environment, still before the runtime starts — hydration's `set_var` is
-/// only the file-vs-env resolution step, not the long-term home of the
-/// secret. The placement guard in the tests pins both call sites so a later
-/// refactor cannot quietly move them after the runtime starts.
+/// then, on Unix (`#[cfg(unix)]`), zeroes the current value again and
+/// takes the name back out of the environment, still before the runtime
+/// starts — hydration's `set_var` is only the file-vs-env resolution
+/// step, not the long-term home of the secret. The placement guard in
+/// the tests pins both call sites so a later refactor cannot quietly
+/// move them after the runtime starts.
 pub fn hydrate() -> Vec<(&'static str, Source)> {
     let mut out = Vec::with_capacity(HYDRATED.len());
     for var in HYDRATED {

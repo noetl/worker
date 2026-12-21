@@ -105,11 +105,13 @@ pub(crate) const MAX_PREDISPATCH_ATTEMPTS: u32 = 3;
 /// An entry that is not an ASCII env-var name (`^[A-Za-z_][A-Za-z0-9_]*$`)
 /// is skipped before any lookup. That check is shape-based protection
 /// against accidentally pasting a shaped secret such as `KEY=VALUE`, a
-/// JWT, or a hyphenated token. It is not a guarantee against a secret
-/// whose format happens to be a valid identifier, such as `ghp_...` or
-/// `AKIA...`. Its text is not retained and is not logged: a warning
-/// carries only how many such entries there were, so a secret pasted
-/// into the allow-list cannot land in the startup log.
+/// JWT, or a hyphenated token. A rejected entry's text is not retained
+/// and is not logged: a warning carries only how many such entries there
+/// were, so a rejected secret pasted into the allow-list cannot land in
+/// the startup log. The check is not a guarantee against a secret whose
+/// format happens to be a valid identifier, such as `ghp_...` or
+/// `AKIA...`: that entry still passes `is_env_var_name` and, if
+/// unresolved, appears by name in the unresolved-names warning.
 pub(crate) fn load_keychain_env_allowlist(
     internal_token: Option<&InternalApiToken>,
 ) -> HashMap<String, String> {
