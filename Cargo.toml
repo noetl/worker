@@ -320,10 +320,11 @@ wasmtime = { version = "27", optional = true }
 # does not pass a provenance handshake, so publish behaviour matches 6.4.3.
 # 6.6.0 (tools#149, tools#143): additive opt-in
 # `tools::build_persistent_source` / `PersistentSource`, compiled with the
-# default `pubsub` feature. The worker still calls `build_source` and
-# `PollOptions::new`, so this re-pin (tools#143 item 3) leaves the existing
-# poll path in place, including the 5s real-Pub/Sub floor. `mode: persistent`
-# and a poll-cap change (tools#143 item 4) stay out of this pin.
+# default `pubsub` feature. The continuous runtime calls that factory when a
+# subscription sets `mode: persistent`; every other subscription still uses
+# `build_source`. The runtime keeps the crate's 5s `POLL_TIMEOUT_MAX_MS` poll
+# cap (normalized once through `PollOptions::new`); `mode: persistent` is
+# opt-in and only changes how the Pub/Sub source is held open.
 noetl-tools = "=6.6.0"
 
 # Shared execution core -- types and utilities shared with the noetl

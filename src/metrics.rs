@@ -168,6 +168,9 @@ pub struct WorkerMetrics {
     /// Times a per-subscription rate limit engaged, by source + reason
     /// (`dispatch_rate` / `max_in_flight`) — RFC §9 backpressure.
     pub subscription_rate_limited_total: IntCounterVec,
+    /// Subscription source poll failures, by source + kind
+    /// (`permanent` / `transient`) — `on_source_failure` (noetl/worker#435).
+    pub subscription_source_failures_total: IntCounterVec,
 
     // --- CQRS event materializer (noetl/ai-meta#103) -------------------------
     /// Events drained from `noetl_events` by the materializer consume-loop.
@@ -1088,6 +1091,18 @@ impl WorkerMetrics {
         registry
             .register(Box::new(subscription_rate_limited_total.clone()))
             .expect("register subscription_rate_limited_total");
+
+        let subscription_source_failures_total = IntCounterVec::new(
+            prometheus::Opts::new(
+                "noetl_subscription_source_failures_total",
+                "Subscription source poll failures, by source + kind (permanent / transient).",
+            ),
+            &["source", "kind"],
+        )
+        .expect("subscription_source_failures_total metric");
+        registry
+            .register(Box::new(subscription_source_failures_total.clone()))
+            .expect("register subscription_source_failures_total");
 
         let materializer_drained_total = IntCounter::new(
             "noetl_worker_materializer_drained_total",
@@ -2021,6 +2036,7 @@ impl WorkerMetrics {
             subscription_batch_dispatch_total,
             subscription_batch_messages_total,
             subscription_rate_limited_total,
+            subscription_source_failures_total,
             materializer_drained_total,
             materializer_projected_total,
             materializer_duplicates_total,
@@ -2218,6 +2234,15 @@ pub fn record_subscription_rate_limited(source: &str, reason: &str) {
     WorkerMetrics::global()
         .subscription_rate_limited_total
         .with_label_values(&[source, reason])
+        .inc();
+}
+
+/// Record one subscription source poll failure, by `kind`
+/// (`permanent` / `transient`).
+pub fn record_subscription_source_failure(source: &str, kind: &str) {
+    WorkerMetrics::global()
+        .subscription_source_failures_total
+        .with_label_values(&[source, kind])
         .inc();
 }
 
