@@ -12,12 +12,18 @@
 //! # Why hydration still writes the environment
 //!
 //! The file has to win over an existing env value before anything captures the
-//! token. [`hydrate`] does that write, and [`super::internal_token::load_and_scrub`]
-//! is the single read: it normalises the value and removes
+//! token. [`hydrate`] does that write. On Unix it first zeroes the bytes
+//! `getenv` still points at, because `setenv` / `std::env::set_var` hangs a
+//! new heap string off the `environ` slot and would otherwise leave the
+//! previous value in the initial environment block that
+//! `/proc/<pid>/environ` reads. [`super::internal_token::load_and_scrub`]
+//! is the single read: it copies the value, on Unix zeroes the bytes
+//! `getenv` currently points at, then `remove_var`s
 //! `NOETL_INTERNAL_API_TOKEN` from the process environment before the runtime
-//! starts. Consumers receive the resolved token as a parameter. They do not
-//! call `std::env::var` for it — a later reader added against the environment
-//! would see it unset, which is the point.
+//! starts. `remove_var` only drops libc's pointer; the overwrite is what
+//! clears the secret bytes. Consumers receive the resolved token as a
+//! parameter. They do not call `std::env::var` for it — a later reader added
+//! against the environment would see it unset, which is the point.
 //!
 //! # Inert by default
 //!
@@ -73,17 +79,29 @@ pub fn decide(file_var: Option<&str>, file_contents: Option<&str>) -> Source {
 
 /// Hydrate `<VAR>` from `<VAR>_FILE` for each entry of [`HYDRATED`].
 ///
+/// When a readable non-empty file wins, this overwrites `<VAR>` in the
+/// process environment so later readers see the file value. On Unix it
+/// first zeroes the current value through the `getenv` pointer: `setenv`
+/// replaces that pointer with a heap copy and would otherwise leave the
+/// previous bytes in the initial environment block. On Unix
+/// (`#[cfg(unix)]`), `load_and_scrub` later zeroes whatever `getenv` then
+/// points at and `remove_var`s the name.
+///
 /// # Safety
 ///
 /// Calls `std::env::set_var`, which is `unsafe` in Rust 2024 because concurrent
 /// readers race it (edition 2021 still accepts the call without an `unsafe`
-/// block; the race is the same). This MUST run at the very top of `main`,
+/// block; the race is the same). On Unix this also writes through the
+/// `getenv` pointer (`zero_current_environ_value`), which is only sound
+/// while the process is still single-threaded: no other thread may be in
+/// `getenv` / `setenv` / `putenv`. This MUST run at the very top of `main`,
 /// before any thread is spawned. [`super::internal_token::load_and_scrub`]
-/// then takes the value back out of the environment, still before the runtime
-/// starts — hydration's `set_var` is only the file-vs-env resolution step, not
-/// the long-term home of the secret. The placement guard in the tests pins
-/// both call sites so a later refactor cannot quietly move them after the
-/// runtime starts.
+/// then, on Unix (`#[cfg(unix)]`), zeroes the current value again and
+/// takes the name back out of the environment, still before the runtime
+/// starts — hydration's `set_var` is only the file-vs-env resolution
+/// step, not the long-term home of the secret. The placement guard in
+/// the tests pins both call sites so a later refactor cannot quietly
+/// move them after the runtime starts.
 pub fn hydrate() -> Vec<(&'static str, Source)> {
     let mut out = Vec::with_capacity(HYDRATED.len());
     for var in HYDRATED {

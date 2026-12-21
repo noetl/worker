@@ -32,8 +32,10 @@ fn main() -> Result<()> {
 
     // Single read of NOETL_INTERNAL_API_TOKEN. On Unix the value bytes are
     // overwritten in place before `remove_var`, which only drops libc's
-    // pointer; `hydrate` above did the same overwrite before any `set_var`,
-    // so a dual-run file value does not leave the original stack bytes in
+    // pointer. During a dual-run, `hydrate` above does the same overwrite of
+    // the original env value before `set_var`: `setenv` then points the slot
+    // at a new heap copy of the file value, and without that overwrite the
+    // original env value's stack bytes would remain visible in
     // `/proc/<pid>/environ`. `remove_var` is unsafe in Rust 2024: it races
     // any other thread calling `getenv`. This runs before the multi-thread
     // runtime exists, while the process is still single-threaded. The resolved
