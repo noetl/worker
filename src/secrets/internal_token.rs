@@ -85,6 +85,28 @@ impl Drop for EnvRestore {
     }
 }
 
+/// Removes a temporary directory tree when dropped, including on a failed
+/// assertion. Create the directory first, then hold the guard for the rest
+/// of the test.
+#[cfg(test)]
+pub(crate) struct TempDirGuard {
+    path: std::path::PathBuf,
+}
+
+#[cfg(test)]
+impl TempDirGuard {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// Bearer for `/api/internal/*` and the control-plane client's default
 /// `Authorization` header.
 ///
@@ -546,7 +568,12 @@ mod tests {
         const TEST_NAME: &str =
             "secrets::internal_token::tests::linux_proc_environ_drops_the_initial_token";
 
-        if std::env::var(CHILD).ok().as_deref() == Some("1") {
+        // The parent cargo-test process must not take the child path just
+        // because CHILD is present in the ambient environment. The spawned
+        // child is always invoked with `--exact` and this test's full name.
+        let invoked_as_exact_child = std::env::args().any(|arg| arg == "--exact")
+            && std::env::args().any(|arg| arg == TEST_NAME);
+        if invoked_as_exact_child && std::env::var(CHILD).ok().as_deref() == Some("1") {
             linux_scrub_child(MODE, ENV_SECRET, FILE_SECRET);
             return;
         }
@@ -560,6 +587,7 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = TempDirGuard::new(dir.clone());
         let file = dir.join("token");
         std::fs::write(&file, format!("{FILE_SECRET}\n")).unwrap();
 
@@ -572,9 +600,6 @@ mod tests {
             ENV_SECRET,
             TEST_NAME,
         );
-
-        let _ = std::fs::remove_file(&file);
-        let _ = std::fs::remove_dir(&dir);
     }
 
     #[cfg(target_os = "linux")]

@@ -253,8 +253,18 @@ mod tests {
             "NOETL_INTERNAL_API_TOKEN_FILE",
         ]);
         let var = HYDRATED[0];
-        let dir = std::env::temp_dir().join(format!("fe-{}", std::process::id()));
+        // PID alone collides after PID reuse and with a leftover directory
+        // from an earlier run; mix in a timestamp and always remove the tree.
+        let dir = std::env::temp_dir().join(format!(
+            "fe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = crate::secrets::internal_token::TempDirGuard::new(dir.clone());
         let path = dir.join("token");
         std::fs::write(&path, "FILE-VALUE\n").unwrap();
 
@@ -272,8 +282,6 @@ mod tests {
             "FILE-VALUE",
             "the file must OVERWRITE the env value, and its trailing newline              must be trimmed — a bearer with \\n appended fails auth in a way              that looks like a wrong token rather than a formatting bug"
         );
-
-        let _ = std::fs::remove_file(&path);
     }
 
     /// The mirror of the above: with no file, an existing env value must be left
