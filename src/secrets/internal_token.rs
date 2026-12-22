@@ -86,8 +86,8 @@ impl Drop for EnvRestore {
 }
 
 /// Removes a temporary directory tree when dropped, including on a failed
-/// assertion. Create the directory first, then hold the guard for the rest
-/// of the test.
+/// assertion. Create the directory with [`std::fs::create_dir`] first so an
+/// existing path is not adopted, then hold the guard for the rest of the test.
 #[cfg(test)]
 pub(crate) struct TempDirGuard {
     path: std::path::PathBuf,
@@ -586,7 +586,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
         let _cleanup = TempDirGuard::new(dir.clone());
         let file = dir.join("token");
         std::fs::write(&file, format!("{FILE_SECRET}\n")).unwrap();
@@ -626,6 +626,12 @@ mod tests {
         }
         if let Some(ld) = std::env::var_os("LD_LIBRARY_PATH") {
             cmd.env("LD_LIBRARY_PATH", ld);
+        }
+        // cargo llvm-cov sets LLVM_PROFILE_FILE in the parent. env_clear
+        // would drop it, and the child would write default*.profraw into
+        // the working directory.
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            cmd.env("LLVM_PROFILE_FILE", profile);
         }
         let out = cmd.output().expect("spawn environ scrub child");
         let stdout = String::from_utf8_lossy(&out.stdout);

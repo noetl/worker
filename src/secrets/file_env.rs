@@ -263,7 +263,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
         let _cleanup = crate::secrets::internal_token::TempDirGuard::new(dir.clone());
         let path = dir.join("token");
         std::fs::write(&path, "FILE-VALUE\n").unwrap();
