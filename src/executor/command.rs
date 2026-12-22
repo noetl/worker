@@ -8116,7 +8116,18 @@ mod tests {
     /// `PROCESS_ENV_LOCK` (internal-token / file hydration) then this
     /// module's `ENV_LOCK`. [`EnvRestore`] runs on the way out, before
     /// either lock is released — locals drop in reverse declaration order.
+    ///
+    /// Must be the outermost env lock on this thread (`ENV_DEPTH == 0`).
+    /// Taking `PROCESS_ENV_LOCK` while this thread already holds `ENV_LOCK`
+    /// inverts that order and can deadlock against another test that takes
+    /// the two locks in the documented sequence.
     fn with_process_env(keys: &[&'static str], body: impl FnOnce()) {
+        let depth = ENV_DEPTH.with(|d| d.get());
+        assert!(
+            depth == 0,
+            "with_process_env must be outermost to prevent lock-order inversion deadlock: \
+             ENV_DEPTH is {depth}, so this thread already holds ENV_LOCK"
+        );
         let _process = crate::secrets::internal_token::PROCESS_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -8124,6 +8135,16 @@ mod tests {
         let _depth = EnvDepthGuard;
         let _restore = crate::secrets::internal_token::EnvRestore::capture(keys);
         body();
+    }
+
+    /// Hold [`ENV_LOCK`] for `f`. [`CommandExecutor::new`] reads the process
+    /// environment through `load_keychain_env_allowlist`, so construction
+    /// must not race [`EnvGuard`] tests. The lock is released before this
+    /// returns: callers in async tests never hold it across `.await`.
+    fn with_env_lock<T>(f: impl FnOnce() -> T) -> T {
+        let _lock = env_lock_acquire();
+        let _depth = EnvDepthGuard;
+        f()
     }
 
     #[test]
@@ -9484,16 +9505,20 @@ mod tests {
         let client = ControlPlaneClient::new("http://localhost:8082");
         let snowflake = Arc::new(SnowflakeGen::with_node_and_epoch(1, 0));
         let cache = test_cache("wkr-test-ctor");
-        let executor = CommandExecutor::new(
-            client,
-            "worker-1".to_string(),
-            "http://localhost:8082".to_string(),
-            snowflake,
-            cache,
-            crate::state_builder::BuilderMode::Off,
-            crate::state_builder::SharedWalIndex::new(crate::state_builder::WalEventIndex::new()),
-            "nats://localhost:4222".to_string(),
-        );
+        let executor = with_env_lock(|| {
+            CommandExecutor::new(
+                client,
+                "worker-1".to_string(),
+                "http://localhost:8082".to_string(),
+                snowflake,
+                cache,
+                crate::state_builder::BuilderMode::Off,
+                crate::state_builder::SharedWalIndex::new(
+                    crate::state_builder::WalEventIndex::new(),
+                ),
+                "nats://localhost:4222".to_string(),
+            )
+        });
 
         // Verify tools are registered
         assert!(executor.tool_registry.has("shell"));
@@ -10214,16 +10239,20 @@ mod tests {
     }
 
     fn test_executor(base: &str) -> CommandExecutor {
-        CommandExecutor::new(
-            ControlPlaneClient::new(base),
-            "worker-test".to_string(),
-            base.to_string(),
-            Arc::new(SnowflakeGen::with_node_and_epoch(1, 0)),
-            test_cache("wkr-test-predispatch"),
-            crate::state_builder::BuilderMode::Off,
-            crate::state_builder::SharedWalIndex::new(crate::state_builder::WalEventIndex::new()),
-            "nats://localhost:4222".to_string(),
-        )
+        with_env_lock(|| {
+            CommandExecutor::new(
+                ControlPlaneClient::new(base),
+                "worker-test".to_string(),
+                base.to_string(),
+                Arc::new(SnowflakeGen::with_node_and_epoch(1, 0)),
+                test_cache("wkr-test-predispatch"),
+                crate::state_builder::BuilderMode::Off,
+                crate::state_builder::SharedWalIndex::new(
+                    crate::state_builder::WalEventIndex::new(),
+                ),
+                "nats://localhost:4222".to_string(),
+            )
+        })
     }
 
     /// Terminal pre-dispatch failure → emits `call.error` (FAILED) and

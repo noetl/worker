@@ -247,40 +247,45 @@ mod tests {
     /// process will actually send.
     #[test]
     fn the_file_value_wins_over_an_existing_env_value() {
-        let _g = env_lock();
-        let _restore = crate::secrets::internal_token::EnvRestore::capture(&[
-            "NOETL_INTERNAL_API_TOKEN",
-            "NOETL_INTERNAL_API_TOKEN_FILE",
-        ]);
-        let var = HYDRATED[0];
-        // PID alone collides after PID reuse and with a leftover directory
-        // from an earlier run; mix in a timestamp and always remove the tree.
-        let dir = std::env::temp_dir().join(format!(
-            "fe-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        let _cleanup = crate::secrets::internal_token::TempDirGuard::new(dir.clone());
-        let path = dir.join("token");
-        std::fs::write(&path, "FILE-VALUE\n").unwrap();
+        crate::secrets::internal_token::run_isolated_raw_environ_test(
+            "secrets::file_env::tests::the_file_value_wins_over_an_existing_env_value",
+            || {
+                let _g = env_lock();
+                let _restore = crate::secrets::internal_token::EnvRestore::capture(&[
+                    "NOETL_INTERNAL_API_TOKEN",
+                    "NOETL_INTERNAL_API_TOKEN_FILE",
+                ]);
+                let var = HYDRATED[0];
+                // PID alone collides after PID reuse and with a leftover directory
+                // from an earlier run; mix in a timestamp and always remove the tree.
+                let dir = std::env::temp_dir().join(format!(
+                    "fe-{}-{}",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0)
+                ));
+                std::fs::create_dir(&dir).unwrap();
+                let _cleanup = crate::secrets::internal_token::TempDirGuard::new(dir.clone());
+                let path = dir.join("token");
+                std::fs::write(&path, "FILE-VALUE\n").unwrap();
 
-        // SAFETY: guarded by PROCESS_ENV_LOCK; EnvRestore puts the previous
-        // values back, including if an assertion fails.
-        unsafe {
-            std::env::set_var(var, "ENV-VALUE");
-            std::env::set_var(format!("{var}_FILE"), path.to_str().unwrap());
-        }
+                // SAFETY: guarded by PROCESS_ENV_LOCK; EnvRestore puts the previous
+                // values back, including if an assertion fails.
+                unsafe {
+                    std::env::set_var(var, "ENV-VALUE");
+                    std::env::set_var(format!("{var}_FILE"), path.to_str().unwrap());
+                }
 
-        let out = hydrate();
-        assert_eq!(out[0].1, Source::File, "expected the file to be chosen");
-        assert_eq!(
-            std::env::var(var).unwrap(),
-            "FILE-VALUE",
-            "the file must OVERWRITE the env value, and its trailing newline              must be trimmed — a bearer with \\n appended fails auth in a way              that looks like a wrong token rather than a formatting bug"
+                let out = hydrate();
+                assert_eq!(out[0].1, Source::File, "expected the file to be chosen");
+                assert_eq!(
+                    std::env::var(var).unwrap(),
+                    "FILE-VALUE",
+                    "the file must OVERWRITE the env value, and its trailing newline              must be trimmed — a bearer with \\n appended fails auth in a way              that looks like a wrong token rather than a formatting bug"
+                );
+            },
         );
     }
 

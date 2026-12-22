@@ -107,6 +107,72 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// Child-process marker for tests that call raw `libc::getenv` /
+/// `zero_current_environ_value`. The value is the full test name, so an
+/// ambient flag cannot divert a different test.
+#[cfg(test)]
+const RAW_ENVIRON_CHILD: &str = "NOETL_RAW_ENVIRON_TEST_CHILD";
+
+/// Run `body` in a single-test child process.
+///
+/// `zero_current_environ_value` reads raw `libc::getenv` and overwrites the
+/// value bytes in place, bypassing Rust std's internal `ENV_LOCK`. Other
+/// unlocked tests in this crate can concurrently call `set_var` / `remove_var`
+/// or read the environment. Re-executing the one test that needs that write
+/// gives it a process where no other test can race `environ`.
+///
+/// The child is recognised only when this process was invoked with `--exact`
+/// and `test_name`, **and** [`RAW_ENVIRON_CHILD`] is set to `test_name`. After
+/// `body` returns without panicking the child prints a sentinel that contains
+/// `test_name`, so a renamed test cannot pass with zero tests run.
+#[cfg(test)]
+pub(crate) fn run_isolated_raw_environ_test(test_name: &str, body: impl FnOnce()) {
+    let invoked_as_exact_child = std::env::args().any(|arg| arg == "--exact")
+        && std::env::args().any(|arg| arg == test_name);
+    if invoked_as_exact_child && std::env::var(RAW_ENVIRON_CHILD).ok().as_deref() == Some(test_name)
+    {
+        body();
+        println!("RAW_ENVIRON_CHILD_OK:{test_name}");
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.arg("--exact")
+        .arg(test_name)
+        .arg("--test-threads=1")
+        .arg("--nocapture")
+        .env_clear()
+        .env(RAW_ENVIRON_CHILD, test_name);
+    if let Some(ld) = std::env::var_os("LD_LIBRARY_PATH") {
+        cmd.env("LD_LIBRARY_PATH", ld);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(dyld) = std::env::var_os("DYLD_LIBRARY_PATH") {
+            cmd.env("DYLD_LIBRARY_PATH", dyld);
+        }
+        if let Some(dyld) = std::env::var_os("DYLD_FALLBACK_LIBRARY_PATH") {
+            cmd.env("DYLD_FALLBACK_LIBRARY_PATH", dyld);
+        }
+    }
+    // cargo llvm-cov sets LLVM_PROFILE_FILE in the parent. env_clear would
+    // drop it, and the child would write default*.profraw into the working
+    // directory.
+    if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+        cmd.env("LLVM_PROFILE_FILE", profile);
+    }
+    let out = cmd.output().expect("spawn isolated raw-environ child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let sentinel = format!("RAW_ENVIRON_CHILD_OK:{test_name}");
+    assert!(
+        out.status.success() && stdout.contains(&sentinel),
+        "isolated child {test_name} status {:?} stdout {stdout} stderr {stderr}",
+        out.status,
+    );
+}
+
 /// Bearer for `/api/internal/*` and the control-plane client's default
 /// `Authorization` header.
 ///
@@ -404,58 +470,78 @@ mod tests {
 
     #[test]
     fn scrub_trims_a_real_token_and_a_child_does_not_inherit_it() {
-        let _g = lock();
-        let _restore = EnvRestore::capture(&[ENV_NAME]);
-        let secret = "f1-token-should-not-leak";
-        // SAFETY: this test holds PROCESS_ENV_LOCK. Other threads exist; this
-        // is the same hazard as the other env-mutating tests in the crate.
-        // Production `main` calls `load_and_scrub` before any of them.
-        unsafe { std::env::set_var(ENV_NAME, format!("  {secret}\n")) };
-        assert_eq!(sh_var(ENV_NAME, false), format!("  {secret}\n"));
-        let got = load_and_scrub().unwrap().unwrap();
-        assert_eq!(got.as_str(), secret);
-        assert!(std::env::var_os(ENV_NAME).is_none());
-        assert_eq!(sh_var(ENV_NAME, false), "UNSET");
-        let rendered = format!("{got:?}");
-        assert!(!rendered.contains(secret));
-        assert!(rendered.contains("[REDACTED]"));
+        run_isolated_raw_environ_test(
+            "secrets::internal_token::tests::scrub_trims_a_real_token_and_a_child_does_not_inherit_it",
+            || {
+                let _g = lock();
+                let _restore = EnvRestore::capture(&[ENV_NAME]);
+                let secret = "f1-token-should-not-leak";
+                // SAFETY: this test holds PROCESS_ENV_LOCK. Other threads exist; this
+                // is the same hazard as the other env-mutating tests in the crate.
+                // Production `main` calls `load_and_scrub` before any of them.
+                unsafe { std::env::set_var(ENV_NAME, format!("  {secret}\n")) };
+                assert_eq!(sh_var(ENV_NAME, false), format!("  {secret}\n"));
+                let got = load_and_scrub().unwrap().unwrap();
+                assert_eq!(got.as_str(), secret);
+                assert!(std::env::var_os(ENV_NAME).is_none());
+                assert_eq!(sh_var(ENV_NAME, false), "UNSET");
+                let rendered = format!("{got:?}");
+                assert!(!rendered.contains(secret));
+                assert!(rendered.contains("[REDACTED]"));
+            },
+        );
     }
 
     #[test]
     fn scrub_treats_whitespace_as_absent_and_still_removes_the_var() {
-        let _g = lock();
-        let _restore = EnvRestore::capture(&[ENV_NAME]);
-        unsafe { std::env::set_var(ENV_NAME, " \n\t") };
-        assert!(load_and_scrub().unwrap().is_none());
-        assert!(std::env::var_os(ENV_NAME).is_none());
-        assert_eq!(sh_var(ENV_NAME, false), "UNSET");
+        run_isolated_raw_environ_test(
+            "secrets::internal_token::tests::scrub_treats_whitespace_as_absent_and_still_removes_the_var",
+            || {
+                let _g = lock();
+                let _restore = EnvRestore::capture(&[ENV_NAME]);
+                unsafe { std::env::set_var(ENV_NAME, " \n\t") };
+                assert!(load_and_scrub().unwrap().is_none());
+                assert!(std::env::var_os(ENV_NAME).is_none());
+                assert_eq!(sh_var(ENV_NAME, false), "UNSET");
+            },
+        );
     }
 
     #[test]
     fn scrub_rejects_an_embedded_newline_without_panicking_and_removes_the_var() {
-        let _g = lock();
-        let _restore = EnvRestore::capture(&[ENV_NAME]);
-        let secret = "zzqsplit\nsecretvalue";
-        unsafe { std::env::set_var(ENV_NAME, secret) };
-        let err = load_and_scrub().expect_err("embedded newline");
-        let msg = err.to_string();
-        assert!(!msg.contains("zzqsplit"), "{msg}");
-        assert!(!msg.contains("secretvalue"), "{msg}");
-        assert!(std::env::var_os(ENV_NAME).is_none());
-        assert_eq!(sh_var(ENV_NAME, false), "UNSET");
+        run_isolated_raw_environ_test(
+            "secrets::internal_token::tests::scrub_rejects_an_embedded_newline_without_panicking_and_removes_the_var",
+            || {
+                let _g = lock();
+                let _restore = EnvRestore::capture(&[ENV_NAME]);
+                let secret = "zzqsplit\nsecretvalue";
+                unsafe { std::env::set_var(ENV_NAME, secret) };
+                let err = load_and_scrub().expect_err("embedded newline");
+                let msg = err.to_string();
+                assert!(!msg.contains("zzqsplit"), "{msg}");
+                assert!(!msg.contains("secretvalue"), "{msg}");
+                assert!(std::env::var_os(ENV_NAME).is_none());
+                assert_eq!(sh_var(ENV_NAME, false), "UNSET");
+            },
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn scrub_rejects_non_utf8_without_panicking_and_removes_the_var() {
-        use std::os::unix::ffi::OsStringExt;
-        let _g = lock();
-        let _restore = EnvRestore::capture(&[ENV_NAME]);
-        let raw = std::ffi::OsString::from_vec(b"tok\xffen".to_vec());
-        unsafe { std::env::set_var(ENV_NAME, &raw) };
-        let err = load_and_scrub().expect_err("non-utf8");
-        assert!(!err.to_string().contains("tok"));
-        assert!(std::env::var_os(ENV_NAME).is_none());
+        run_isolated_raw_environ_test(
+            "secrets::internal_token::tests::scrub_rejects_non_utf8_without_panicking_and_removes_the_var",
+            || {
+                use std::os::unix::ffi::OsStringExt;
+                let _g = lock();
+                let _restore = EnvRestore::capture(&[ENV_NAME]);
+                let raw = std::ffi::OsString::from_vec(b"tok\xffen".to_vec());
+                unsafe { std::env::set_var(ENV_NAME, &raw) };
+                let err = load_and_scrub().expect_err("non-utf8");
+                assert!(!err.to_string().contains("tok"));
+                assert!(std::env::var_os(ENV_NAME).is_none());
+            },
+        );
     }
 
     /// The parent still has the token. `noetl-tools`' filter, which the shell /
@@ -493,27 +579,33 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_scrub_zeroes_the_value_bytes_before_unset() {
-        unsafe extern "C" {
-            fn getenv(name: *const std::ffi::c_char) -> *mut std::ffi::c_char;
-        }
-        let _g = lock();
-        let _restore = EnvRestore::capture(&[ENV_NAME]);
-        let secret = "environ-bytes-must-be-zero";
-        unsafe { std::env::set_var(ENV_NAME, secret) };
-        let c_name = std::ffi::CString::new(ENV_NAME).unwrap();
-        let ptr = unsafe { getenv(c_name.as_ptr()) };
-        assert!(!ptr.is_null(), "getenv must see the value just set");
-        {
-            let before = unsafe { std::slice::from_raw_parts(ptr as *const u8, secret.len()) };
-            assert_eq!(before, secret.as_bytes());
-        }
+        run_isolated_raw_environ_test(
+            "secrets::internal_token::tests::unix_scrub_zeroes_the_value_bytes_before_unset",
+            || {
+                unsafe extern "C" {
+                    fn getenv(name: *const std::ffi::c_char) -> *mut std::ffi::c_char;
+                }
+                let _g = lock();
+                let _restore = EnvRestore::capture(&[ENV_NAME]);
+                let secret = "environ-bytes-must-be-zero";
+                unsafe { std::env::set_var(ENV_NAME, secret) };
+                let c_name = std::ffi::CString::new(ENV_NAME).unwrap();
+                let ptr = unsafe { getenv(c_name.as_ptr()) };
+                assert!(!ptr.is_null(), "getenv must see the value just set");
+                {
+                    let before =
+                        unsafe { std::slice::from_raw_parts(ptr as *const u8, secret.len()) };
+                    assert_eq!(before, secret.as_bytes());
+                }
 
-        super::zero_current_environ_value(ENV_NAME);
+                super::zero_current_environ_value(ENV_NAME);
 
-        let after = unsafe { std::slice::from_raw_parts(ptr as *const u8, secret.len()) };
-        assert!(
-            after.iter().all(|b| *b == 0),
-            "value bytes must be zeros before remove_var, got {after:?}"
+                let after = unsafe { std::slice::from_raw_parts(ptr as *const u8, secret.len()) };
+                assert!(
+                    after.iter().all(|b| *b == 0),
+                    "value bytes must be zeros before remove_var, got {after:?}"
+                );
+            },
         );
     }
 
