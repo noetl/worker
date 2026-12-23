@@ -118,16 +118,18 @@ pub enum AffinityDecision {
 impl AffinityDecision {}
 
 /// Execution-affinity routing configuration for one stateful worker
-/// replica. It would be resolved once from env at source construction
-/// ([`AffinityConfig::from_env`]), but nothing calls it since T5.
+/// replica. Designed to be resolved once from env at source construction
+/// ([`AffinityConfig::from_env`]); nothing has called it since T5.
 ///
 /// # ⚠ Runtime-inert, and deliberately retained (noetl/ai-meta#266)
 ///
-/// `from_env`, `decide` and `max_redirects` have **no callers** outside this
-/// module: T5 deleted the steering block that used them. The flag used to be
-/// set to `true` on prod and steered nothing; noetl/ai-meta#266 removed
-/// `NOETL_STATE_AFFINITY_ROUTE` from the prod system-pool manifests and the
-/// cluster (noetl/ops 676f928b), and setting it still steers nothing.
+/// `from_env` is never called. `decide`, `is_active`, `owns` and the
+/// `max_redirects` field are used only inside this module (`decide` calls
+/// `is_active` and `owns`) and its tests: T5 deleted the steering block
+/// that used them. `NOETL_STATE_AFFINITY_ROUTE` used to be set to `true`
+/// on prod and steered nothing; noetl/ops 676f928b removed it from the
+/// prod system-pool manifests and the cluster was redeployed without it
+/// (noetl/ai-meta#266), and setting it still steers nothing.
 ///
 /// This type is NOT deleted, because it is not merely dead — it is the written
 /// **specification** of how a replica's shard ownership is selected, and
@@ -139,9 +141,11 @@ impl AffinityDecision {}
 /// [`effective_shard_selection`], and the durable stack's ownership is tested
 /// **against it** rather than against hardcoded numbers. The spec is enforced,
 /// so the two can no longer drift apart in silence. Every knob defaults to today's
-/// behaviour, and because nothing outside this module's tests calls this config,
-/// setting `NOETL_SHARD_COUNT > 1` and turning `NOETL_STATE_AFFINITY_ROUTE` on
-/// would not change worker behaviour.
+/// behaviour. Because nothing outside this module's tests reads this config,
+/// turning `NOETL_STATE_AFFINITY_ROUTE` on does not enable affinity steering;
+/// `NOETL_SHARD_COUNT`/`NOETL_SHARD_INDEX` are still read by the durable
+/// event-log stack (`ehdb::eventlog_backend::ownership_from_env`) and do change
+/// shard ownership.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AffinityConfig {
     /// `0..shard_count-1` — which shard this replica owns
@@ -271,8 +275,9 @@ impl AffinityConfig {
     }
 
     /// Whether affinity steering can ever fire for this replica — the flag
-    /// is on and the pool is genuinely multi-shard. Used to fast-path the
-    /// pull loop (skip the drive-step string compare entirely when off).
+    /// is on and the pool is genuinely multi-shard. It was used to fast-path
+    /// the pull loop (skip the drive-step string compare entirely when off);
+    /// it is now only used by [`AffinityConfig::decide`].
     pub fn is_active(&self) -> bool {
         self.enabled && self.shard_count > 1
     }
