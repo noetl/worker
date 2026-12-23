@@ -118,14 +118,16 @@ pub enum AffinityDecision {
 impl AffinityDecision {}
 
 /// Execution-affinity routing configuration for one stateful worker
-/// replica. Resolved once from env at source construction
-/// ([`AffinityConfig::from_env`]).
+/// replica. It would be resolved once from env at source construction
+/// ([`AffinityConfig::from_env`]), but nothing calls it since T5.
 ///
 /// # ⚠ Runtime-inert, and deliberately retained (noetl/ai-meta#266)
 ///
 /// `from_env`, `decide` and `max_redirects` have **no callers** outside this
-/// module: T5 deleted the steering block that used them, so
-/// `NOETL_STATE_AFFINITY_ROUTE` is set to `true` on prod and steers nothing.
+/// module: T5 deleted the steering block that used them. The flag used to be
+/// set to `true` on prod and steered nothing; noetl/ai-meta#266 removed
+/// `NOETL_STATE_AFFINITY_ROUTE` from the prod system-pool manifests and the
+/// cluster (noetl/ops 676f928b), and setting it still steers nothing.
 ///
 /// This type is NOT deleted, because it is not merely dead — it is the written
 /// **specification** of how a replica's shard ownership is selected, and
@@ -137,9 +139,9 @@ impl AffinityDecision {}
 /// [`effective_shard_selection`], and the durable stack's ownership is tested
 /// **against it** rather than against hardcoded numbers. The spec is enforced,
 /// so the two can no longer drift apart in silence. Every knob defaults to today's
-/// behaviour, so a worker carrying this code is behaviour-neutral until an
-/// operator both sets `NOETL_SHARD_COUNT > 1` and turns
-/// `NOETL_STATE_AFFINITY_ROUTE` on.
+/// behaviour, and because nothing outside this module's tests calls this config,
+/// setting `NOETL_SHARD_COUNT > 1` and turning `NOETL_STATE_AFFINITY_ROUTE` on
+/// would not change worker behaviour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AffinityConfig {
     /// `0..shard_count-1` — which shard this replica owns
