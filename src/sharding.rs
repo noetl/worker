@@ -14,9 +14,9 @@
 //! Phase 4 added *cooperative steering*: a replica that pulled a drive
 //! command it did **not** own NAK'd it back to the shared consumer (a
 //! bounded number of times) so the **owning** replica could pick it up.
-//! T5 deleted that steering block. [`AffinityConfig`] retains the written
-//! spec; see those docs for the runtime-inert status of `from_env`,
-//! `decide`, `is_active`, `owns`, and `max_redirects`.
+//! T5 deleted that steering code from the pull loop. [`AffinityConfig`]
+//! retains the written spec; see those docs for the runtime-inert status
+//! of `from_env`, `decide`, `is_active`, `owns`, and `max_redirects`.
 //!
 //! ## Ownership hash — reuse #116, byte-identical
 //!
@@ -30,16 +30,19 @@
 //! `(execution_id, shard_count) → shard` vectors the server's own test
 //! pins, so the two implementations can never silently drift. Because the
 //! hash is stable across replicas, every worker configured with the same
-//! `NOETL_SHARD_COUNT` agrees on which replica owns an execution.
+//! `NOETL_SHARD_COUNT` agrees on which replica owns an execution (when
+//! ownership is consulted; see below).
 //!
 //! ## What is still live
 //!
-//! Shard selection and ownership remain in force.
-//! [`effective_shard_selection`] is the shared `(shard_index, shard_count)`
-//! rule. When the `durable_segment` event-log backend is selected
-//! (`NOETL_EHDB_EVENTLOG_BACKEND`, default `local_reference`),
-//! `NOETL_SHARD_COUNT` / `NOETL_SHARD_INDEX` change shard ownership via
+//! Shard selection is still live only for the durable event-log stack:
+//! when `durable_segment` is selected (`NOETL_EHDB_EVENTLOG_BACKEND`,
+//! default `local_reference`, where `NOETL_SHARD_COUNT`/`NOETL_SHARD_INDEX`
+//! have no effect), they change ownership via
 //! `ehdb::eventlog_backend::ownership_from_env`.
+//! [`effective_shard_selection`] is the reference `(shard_index, shard_count)`
+//! rule; `ownership_from_env` is tested against it in
+//! `ownership_selection_is_the_same_rule_the_affinity_config_uses`.
 //!
 //! ## Correctness was independent of routing
 //!
@@ -69,20 +72,23 @@ const SHARD_HASH_SEED: u64 = 0;
 /// The synthetic step name the server assigns to the control-plane drive
 /// command (`system/orchestrate` wasm dispatch). Mirrors
 /// `crate::executor::command::ORCHESTRATE_STEP_NAME`; the drift guard is
-/// `tests::drive_step_name_matches_executor`. Affinity steering fires
-/// **only** for commands carrying this step — stateless tool commands
-/// (http / postgres / …) run immediately with zero added latency.
+/// `tests::drive_step_name_matches_executor`. In the retained Phase 4 spec,
+/// affinity steering fired **only** for commands carrying this step —
+/// stateless tool commands (http / postgres / …) ran immediately with zero
+/// added latency. T5 deleted that steering code from the pull loop.
 pub const DRIVE_STEP_NAME: &str = "__orchestrate__";
 
-/// Default redirect budget: how many times a non-owning replica NAKs a
-/// drive command back to the shared consumer before processing it locally
-/// anyway (owner presumed absent). Bounds worst-case added latency to
-/// `max_redirects × nak_delay`.
+/// Default redirect budget in the retained Phase 4 spec: how many times a
+/// non-owning replica NAK'd a drive command back to the shared consumer
+/// before processing it locally anyway (owner presumed absent). Bounded
+/// worst-case added latency to `max_redirects × nak_delay`. Unused at
+/// runtime since T5.
 const DEFAULT_MAX_REDIRECTS: i64 = 2;
 
-/// Default delay applied to an affinity NAK so the redelivery gives the
-/// owner replica a window to pull it (and the non-owner does not hot-spin
-/// re-grabbing its own NAK).
+/// Default delay applied to an affinity NAK in the retained Phase 4 spec,
+/// so the redelivery gave the owner replica a window to pull it (and the
+/// non-owner did not hot-spin re-grabbing its own NAK). Unused at runtime
+/// since T5.
 const DEFAULT_NAK_DELAY_MS: u64 = 150;
 
 /// Compute the shard index that owns an `execution_id`.
@@ -291,13 +297,15 @@ impl AffinityConfig {
         self.enabled && self.shard_count > 1
     }
 
-    /// Decide what to do with a pulled command.
+    /// Decide what to do with a pulled command under the retained Phase 4
+    /// spec. Unused at runtime since T5; tests still call it.
     ///
     /// - `is_drive_command`: the notification's step is [`DRIVE_STEP_NAME`]
-    ///   (only drive builds read the WAL index, so only they benefit).
-    /// - `delivered`: the JetStream redelivery count for this message
-    ///   (`msg.info().delivered`, `1` on first delivery). Bounds how many
-    ///   times a non-owner NAKs before giving up and processing locally.
+    ///   (only drive builds read the WAL index, so only they benefited).
+    /// - `delivered`: the redelivery count for this message (`1` on first
+    ///   delivery). In the deleted JetStream pull loop this was
+    ///   `msg.info().delivered`. Bounds how many times a non-owner NAK'd
+    ///   before giving up and processing locally.
     pub fn decide(
         &self,
         is_drive_command: bool,
@@ -358,9 +366,9 @@ mod tests {
     #[test]
     fn drive_step_name_matches_executor() {
         // Drift guard: the executor's control-plane drive step name must
-        // equal the const affinity keys off. If the executor renames it,
-        // this fails and the affinity fast-path silently steering nothing
-        // is caught here rather than in prod.
+        // equal the const the retained affinity spec keyed off. If the
+        // executor renames it, this fails. T5 deleted the affinity
+        // fast-path; this guard remains so a rename is still caught.
         assert_eq!(DRIVE_STEP_NAME, "__orchestrate__");
     }
 
