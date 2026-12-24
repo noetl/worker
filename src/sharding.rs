@@ -1,22 +1,22 @@
-//! Execution-affinity sharding — worker-side ownership hash + routing
-//! policy (noetl/ai-meta#166 Phase 4).
+//! Execution-affinity sharding — worker-side ownership hash and the
+//! retained Phase 4 routing spec (noetl/ai-meta#166).
 //!
-//! ## What this is
+//! ## What this was
 //!
-//! All replicas of a worker pool bind the **same** durable JetStream pull
-//! consumer (formerly `crate::nats::subscriber`, deleted at T5), so an
-//! off-server drive
-//! command (`__orchestrate__`) is delivered to whichever replica pulls it
-//! first — with **no execution affinity**. A hop for execution `E`
-//! frequently lands on a replica that does not have `E` warm in its
+//! Replicas of a worker pool bound the **same** durable JetStream pull
+//! consumer (`crate::nats::subscriber`; T5 deleted `src/nats/`), so an
+//! off-server drive command (`__orchestrate__`) went to whichever replica
+//! pulled it first, with **no execution affinity**. A hop for execution
+//! `E` often landed on a replica that did not have `E` warm in its
 //! [`crate::state_builder::WalEventIndex`], forcing a Phase-3 cold-load
 //! ([`crate::state_reader`]) or a WAL replay.
 //!
-//! Phase 4 adds *cooperative steering*: a replica that pulls a drive
-//! command it does **not** own NAKs it back to the shared consumer (a
-//! bounded number of times) so the **owning** replica — the one that
-//! already has the execution warm — can pick it up. Cold-loads become the
-//! rare fallback rather than the common case across a multi-replica pool.
+//! Phase 4 added *cooperative steering*: a replica that pulled a drive
+//! command it did **not** own NAK'd it back to the shared consumer (a
+//! bounded number of times) so the **owning** replica could pick it up.
+//! T5 deleted that steering block. [`AffinityConfig`] retains the written
+//! spec; see those docs for the runtime-inert status of `from_env`,
+//! `decide`, `is_active`, `owns`, and `max_redirects`.
 //!
 //! ## Ownership hash — reuse #116, byte-identical
 //!
@@ -29,23 +29,31 @@
 //! `tests::shard_for_matches_server_pinned_vectors` pins the same
 //! `(execution_id, shard_count) → shard` vectors the server's own test
 //! pins, so the two implementations can never silently drift. Because the
-//! hash is stable across replicas, every stateful worker configured with
-//! the same `NOETL_SHARD_COUNT` agrees on which replica owns an execution
-//! — the property that makes cooperative steering converge.
+//! hash is stable across replicas, every worker configured with the same
+//! `NOETL_SHARD_COUNT` agrees on which replica owns an execution.
 //!
-//! ## Correctness is independent of routing
+//! ## What is still live
 //!
-//! Affinity only biases **where** a hop preferentially runs; it never
-//! changes **whether** a hop can run correctly. A NAK-before-claim
-//! performs no claim and emits no event, so a redirect can never
-//! double-process a hop (claim atomicity is the exactly-once gate) and
-//! redelivery guarantees it is never dropped. When the owner is
+//! Shard selection and ownership remain in force.
+//! [`effective_shard_selection`] is the shared `(shard_index, shard_count)`
+//! rule. When the `durable_segment` event-log backend is selected
+//! (`NOETL_EHDB_EVENTLOG_BACKEND`, default `local_reference`),
+//! `NOETL_SHARD_COUNT` / `NOETL_SHARD_INDEX` change shard ownership via
+//! `ehdb::eventlog_backend::ownership_from_env`.
+//!
+//! ## Correctness was independent of routing
+//!
+//! Affinity only biased **where** a hop preferentially ran; it never
+//! changed **whether** a hop could run correctly. A NAK-before-claim
+//! performed no claim and emitted no event, so a redirect could never
+//! double-process a hop (claim atomicity was the exactly-once gate) and
+//! redelivery guaranteed it was never dropped. When the owner was
 //! absent/dead (pod loss, mid-rebalance) the redirect budget
-//! ([`AffinityConfig::max_redirects`]) is exhausted and any replica
-//! processes it via the Phase-3 cold-load / WAL-replay backstop. So a
-//! mis-route or a rebalance is a **latency** regression only, never a
+//! ([`AffinityConfig::max_redirects`]) was exhausted and any replica
+//! processed it via the Phase-3 cold-load / WAL-replay backstop. A
+//! mis-route or a rebalance was a **latency** regression only, never a
 //! divergence — the append-only event log and the idempotent off-server
-//! re-drive (noetl/ai-meta#141, noetl/ai-meta#171) remain the safety net.
+//! re-drive (noetl/ai-meta#141, noetl/ai-meta#171) remained the safety net.
 
 use std::hash::Hasher;
 use std::time::Duration;
