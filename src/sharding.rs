@@ -36,10 +36,10 @@
 //! ## What is still live
 //!
 //! Shard selection is still live only for the durable event-log stack:
-//! when `durable_segment` is selected (`NOETL_EHDB_EVENTLOG_BACKEND`,
-//! default `local_reference`, where `NOETL_SHARD_COUNT`/`NOETL_SHARD_INDEX`
-//! have no effect), they change ownership via
-//! `ehdb::eventlog_backend::ownership_from_env`.
+//! when `durable_segment` is selected (`NOETL_EHDB_EVENTLOG_BACKEND`),
+//! `NOETL_SHARD_COUNT`/`NOETL_SHARD_INDEX` change ownership via
+//! `ehdb::eventlog_backend::ownership_from_env`; the default
+//! `local_reference` backend ignores them.
 //! [`effective_shard_selection`] is the reference `(shard_index, shard_count)`
 //! rule; `ownership_from_env` is tested against it in
 //! `ownership_selection_is_the_same_rule_the_affinity_config_uses`.
@@ -109,7 +109,7 @@ pub fn shard_for(execution_id: i64, shard_count: u32) -> u32 {
 }
 
 /// What a replica should do with a freshly-pulled command under the
-/// execution-affinity policy.
+/// retained Phase 4 execution-affinity spec. Unused at runtime since T5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AffinityDecision {
     /// Affinity does not apply — not a drive command, or affinity is
@@ -119,13 +119,13 @@ pub enum AffinityDecision {
     /// expected).
     Owned,
     /// A drive command this replica does not own, with redirect budget
-    /// remaining — NAK it back to the shared consumer to steer it toward
-    /// the owner.
+    /// remaining — in the retained Phase 4 spec, NAK it back to the shared
+    /// consumer to steer it toward the owner.
     Redirect,
     /// A drive command this replica does not own, but the redirect budget
-    /// is exhausted (owner presumed absent) — process it locally anyway
-    /// via the Phase-3 cold-load / WAL-replay backstop. Liveness over
-    /// affinity; never drop the hop.
+    /// is exhausted (owner presumed absent) — in the retained Phase 4 spec,
+    /// process it locally anyway via the Phase-3 cold-load / WAL-replay
+    /// backstop. Liveness over affinity; never drop the hop.
     ForcedLocal,
 }
 
@@ -174,9 +174,11 @@ pub struct AffinityConfig {
     /// [`AffinityConfig::decide`] always returns
     /// [`AffinityDecision::NotApplicable`].
     pub enabled: bool,
-    /// Redirect budget (`NOETL_STATE_AFFINITY_MAX_REDIRECTS`).
+    /// Redirect budget in the retained Phase 4 spec
+    /// (`NOETL_STATE_AFFINITY_MAX_REDIRECTS`).
     pub max_redirects: i64,
-    /// Delay applied to an affinity NAK (`NOETL_STATE_AFFINITY_NAK_DELAY_MS`).
+    /// Delay applied to an affinity NAK in the retained Phase 4 spec
+    /// (`NOETL_STATE_AFFINITY_NAK_DELAY_MS`). Unused at runtime since T5.
     pub nak_delay: Duration,
 }
 
@@ -289,10 +291,11 @@ impl AffinityConfig {
         shard_for(execution_id, self.shard_count) == self.shard_index
     }
 
-    /// Whether affinity steering can ever fire for this replica — the flag
-    /// is on and the pool is genuinely multi-shard. It was used to fast-path
-    /// the pull loop (skip the drive-step string compare entirely when off);
-    /// outside tests, it is now only used by [`AffinityConfig::decide`].
+    /// Whether affinity steering could ever fire for this replica in the
+    /// retained Phase 4 spec — the flag is on and the pool is genuinely
+    /// multi-shard. It was used to fast-path the pull loop (skip the
+    /// drive-step string compare entirely when off); outside tests, it is
+    /// now only used by [`AffinityConfig::decide`].
     pub fn is_active(&self) -> bool {
         self.enabled && self.shard_count > 1
     }
@@ -318,8 +321,9 @@ impl AffinityConfig {
         if self.owns(execution_id) {
             return AffinityDecision::Owned;
         }
-        // Non-owner. Steer to the owner while redelivery budget remains,
-        // else process locally (owner presumed absent) — never drop it.
+        // Non-owner. In the retained Phase 4 spec, steer to the owner while
+        // redelivery budget remains, else process locally (owner presumed
+        // absent) — never drop it.
         if delivered <= self.max_redirects {
             AffinityDecision::Redirect
         } else {
