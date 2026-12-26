@@ -1054,12 +1054,16 @@ fn mirror_live_window_inner(env: &EnvMap, payloads: &[serde_json::Value]) -> Pro
 // no other call site, and that is precisely the configuration that makes the
 // tier correct.
 //
-// What this does NOT do, stated because the opposite claim is how #259 happened:
-// it does not make any reader read projections from EHDB. The incumbent
-// `noetl.projection_snapshot` upsert runs unchanged in every mode, and
-// `orch_snapshot::load_latest` still answers from Postgres. `primary` here means
-// "the write path claims authority and says so, verifiably" — the read-serve is
-// phase B1 of ai-meta#265.
+// What this block does NOT do, stated because the opposite claim is how #259
+// happened: wiring this write-path decision does not itself make any reader
+// read projections from EHDB. The incumbent `noetl.projection_snapshot`
+// upsert runs unchanged in every mode. Server-side read-serve arrived in
+// ai-meta#265 phase B1 (`noetl/server`, shipped in v3.85.0):
+// `orch_snapshot::load_latest` resolves from the EHDB projection tier when
+// `NOETL_EHDB_PROJECTION_READ_SOURCE` is `verify` or `tier` (with `wal` as a
+// separate WAL-fold mode), and under the default `postgres` still answers
+// from Postgres. `primary` here means "the write path claims authority and
+// says so, verifiably".
 // ---------------------------------------------------------------------------
 
 /// One service-resolved projection append's serve verdict. Twin of
