@@ -125,9 +125,13 @@ pub fn decide(
 /// [ai-meta#265](https://github.com/noetl/ai-meta/issues/265) A2, and what it
 /// means there is narrower than for the event log, so it is worth stating
 /// rather than leaving to be inferred from membership: the projection tier's
-/// **write** path consults [`decide`] and reports the verdict, and no reader
-/// resolves projections from EHDB yet — `orch_snapshot::load_latest` still
-/// answers from `noetl.projection_snapshot`. Read-serve is #265 phase B1.
+/// **write** path consults [`decide`] and reports the verdict, and wiring that
+/// write path did not by itself give the tier a reader. Server-side read-serve
+/// arrived in #265 phase B1 (`noetl/server`, shipped in v3.85.0):
+/// `orch_snapshot::load_latest` resolves snapshots from the EHDB projection
+/// tier when `NOETL_EHDB_PROJECTION_READ_SOURCE` is `verify` or `tier` (with
+/// `wal` as a separate WAL-fold mode), while the default `postgres` still
+/// answers from `noetl.projection_snapshot`.
 /// Membership here means "the flag is not inert", which is exactly the question
 /// #259 was about; it does not mean "the incumbent has been replaced".
 ///
