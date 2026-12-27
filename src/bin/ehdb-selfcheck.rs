@@ -32,6 +32,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Refuse a shard count that does not divide 4096 before opening or
+    // modifying storage. `main` returns ExitCode, so a validation error is
+    // printed and mapped to the misconfig exit (4) rather than `?`.
+    if let Err(e) = noetl_worker::sharding::validate_shard_env_from_process() {
+        eprintln!("{e:#}");
+        return ExitCode::from(4);
+    }
     let env = ehdb::process_env();
 
     match args.first().map(String::as_str) {
