@@ -32,11 +32,12 @@
 //!
 //! The cutover is reversible with **two independent levers**:
 //!
-//! 1. **Runtime flag (operational, instant, no redeploy)** — flip
+//! 1. **Runtime flag (operational, on restart, no redeploy)** — flip
 //!    `NOETL_EHDB_PROJECTION` from `primary` back to `shadow`/`off` and the
-//!    worker's primary write-path decision stops immediately.  Server-side
-//!    reads are controlled separately by `NOETL_EHDB_PROJECTION_READ_SOURCE`
-//!    (`postgres` default).  Zero data loss: the primary path only ever materializes into
+//!    worker's primary write-path decision stops once the worker restarts
+//!    with the new value.  Server-side reads are controlled separately by
+//!    `NOETL_EHDB_PROJECTION_READ_SOURCE` (`postgres` default).  Zero data
+//!    loss: the primary path only ever materializes into
 //!    the derived EHDB `KeepAll` projection store by consuming already-authored
 //!    events and never mutates/deletes anything the incumbent owns, so the
 //!    incumbent read-models are exactly as they were, and the EHDB store stays
@@ -90,14 +91,14 @@ const DEFAULT_CONSUMER: &str = "noetl-projection-shadow";
 /// comparison — the projection read is bounded like every other EHDB op.
 const READBACK_LIMIT: usize = 4_096;
 
-/// Compile-time kill switch for primary-serve.  Phase 9 tier 2 activates it
-/// (`true`): this build *can* serve the projection read-models authoritatively
-/// from EHDB.  Whether it *does* is the pure runtime choice of
-/// `NOETL_EHDB_PROJECTION` (`primary` serves; `shadow`/`off` keep the PostgreSQL
-/// materializer authoritative), so the cutover stays reversible without a
-/// redeploy.  Setting this back to `false` is the belt-and-suspenders structural
-/// rollback — it makes primary-serve unreachable regardless of config (the
-/// `primary` flag then degrades to [`ProjectionOutcome::PrimaryUnavailable`]).
+/// Compile-time kill switch for the primary write-path decision
+/// (ai-meta#265 A2).  Phase 9 tier 2 activates it (`true`): this build *can*
+/// take that write-path decision when `NOETL_EHDB_PROJECTION` is `primary`.
+/// Server-side reads are controlled separately by
+/// `NOETL_EHDB_PROJECTION_READ_SOURCE`.  Setting this back to `false` is the
+/// belt-and-suspenders structural rollback — it makes the primary write-path
+/// decision unreachable regardless of config (the `primary` flag then
+/// degrades to [`ProjectionOutcome::PrimaryUnavailable`]).
 pub const PRIMARY_SERVE_ACTIVATED: bool = true;
 
 /// Which projection engine the tier is driven by.
@@ -1070,7 +1071,8 @@ fn mirror_live_window_inner(env: &EnvMap, payloads: &[serde_json::Value]) -> Pro
 // `orch_snapshot::load_latest` may resolve from the EHDB projection tier when
 // `NOETL_EHDB_PROJECTION_READ_SOURCE` is `verify` or `tier`, falling back to
 // the incumbent when the tier cannot serve (`wal`, a separate WAL-sourced mode
-// added in ai-meta#265 Phase 3, never falls back to Postgres), and under the
+// added in ai-meta#265 Phase 3, never falls back to
+// `noetl.projection_snapshot`), and under the
 // default `postgres` still answers from Postgres. `primary` here means "the
 // write path claims authority and says so, verifiably".
 // ---------------------------------------------------------------------------

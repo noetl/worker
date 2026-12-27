@@ -132,8 +132,8 @@ pub fn decide(
 /// tier when `NOETL_EHDB_PROJECTION_READ_SOURCE` is `verify` or `tier`,
 /// falling back to the incumbent `noetl.projection_snapshot` when the tier
 /// cannot serve.  `wal`, a separate WAL-sourced mode added in ai-meta#265
-/// Phase 3, never falls back to Postgres.  The default `postgres` still
-/// answers from `noetl.projection_snapshot`.
+/// Phase 3, never falls back to `noetl.projection_snapshot`.  The default
+/// `postgres` still answers from `noetl.projection_snapshot`.
 /// Membership here means "the flag is not inert", which is exactly the question
 /// #259 was about; it does not mean "the incumbent has been replaced".
 ///
