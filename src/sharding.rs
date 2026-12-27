@@ -18,14 +18,19 @@
 //! retains the written spec; see those docs for the runtime-inert status
 //! of `from_env`, `decide`, `is_active`, `owns`, and `max_redirects`.
 //!
-//! ## Ownership hash — reuse #116, byte-identical
+//! ## Ownership hash — reuse #116
 //!
-//! [`shard_for`] is a verbatim reimplementation of `noetl-server`'s
-//! `src/sharding.rs` `shard_for`: [`twox_hash::XxHash64`] with a fixed
-//! seed of `0` over the 8 little-endian bytes of `execution_id`, taken
-//! `% shard_count`. The server crate is a binary (not a library) so the
-//! function is duplicated rather than imported; [`twox_hash`] is already
-//! in the dependency tree. The unit test
+//! [`shard_for`] hashes with [`twox_hash::XxHash64`] at a fixed seed of
+//! `0` over the 8 little-endian bytes of `execution_id`, then takes
+//! `% shard_count`. `noetl-server` maps via
+//! `(xxh64 % PARTITION_COUNT) % shard_count` with `PARTITION_COUNT = 4096`
+//! (as documented on [`PARTITION_COUNT`]), so [`shard_for`]'s
+//! `xxh64 % shard_count` agrees with the server for every execution id
+//! iff `shard_count` is a positive divisor of [`PARTITION_COUNT`] (`4096`)
+//! — which worker startup now enforces via
+//! [`validate_shard_env_from_process`]. The server crate is a binary (not
+//! a library) so the function is duplicated rather than imported;
+//! [`twox_hash`] is already in the dependency tree. The unit test
 //! `tests::shard_for_matches_server_pinned_vectors` pins the same
 //! `(execution_id, shard_count) → shard` vectors the server's own test
 //! pins, so the two implementations can never silently drift. Because the
@@ -116,9 +121,12 @@ fn parse_shard_u32(var: &str, raw: Option<&str>, default: u32) -> anyhow::Result
 ///
 /// Unset or empty/whitespace-only values default to `shard_count = 1`,
 /// `shard_index = 0`. Non-empty values are trimmed before parsing, matching
-/// `ehdb::eventlog_backend`'s `env_u32`. Checks run in this order (matching
-/// `noetl/server` PR #666): count `== 0`, then [`partition_compatible`],
-/// then `shard_index >= shard_count`.
+/// `ehdb::eventlog_backend`'s `env_u32`. Both `NOETL_SHARD_COUNT` and
+/// `NOETL_SHARD_INDEX` are parsed as `u32` first (and checked for valid
+/// UTF-8 first in [`validate_shard_env_from_process`]). Once parsed, the
+/// range/divisor checks run in this order (matching `noetl/server` PR
+/// #666): `shard_count == 0`, then [`partition_compatible`], then
+/// `shard_index >= shard_count`.
 pub fn validate_shard_env(
     shard_count: Option<&str>,
     shard_index: Option<&str>,
@@ -190,8 +198,12 @@ const DEFAULT_NAK_DELAY_MS: u64 = 150;
 /// Compute the shard index that owns an `execution_id`.
 ///
 /// `XxHash64(seed=0)` over `execution_id.to_le_bytes()`, `% shard_count`.
-/// Byte-identical to `noetl-server` `sharding::shard_for`. `shard_count
-/// <= 1` short-circuits to shard `0` (the single-owner default).
+/// `noetl-server` maps via `(xxh64 % PARTITION_COUNT) % shard_count` with
+/// [`PARTITION_COUNT`] `= 4096`, so this `xxh64 % shard_count` agrees with
+/// the server for every execution id iff `shard_count` is a positive
+/// divisor of [`PARTITION_COUNT`] (`4096`) — which worker startup now
+/// enforces via [`validate_shard_env_from_process`]. `shard_count <= 1`
+/// short-circuits to shard `0` (the single-owner default).
 pub fn shard_for(execution_id: i64, shard_count: u32) -> u32 {
     if shard_count <= 1 {
         return 0;
@@ -315,10 +327,13 @@ pub fn effective_shard_selection(shard_index: u32, shard_count: u32) -> (u32, u3
 }
 
 impl AffinityConfig {
-    /// Resolve the config from env. Invalid combinations degrade to the
-    /// safe (disabled) default with a WARN rather than panicking a worker
-    /// — correctness never depends on affinity, so a misconfigured replica
-    /// simply runs every command it pulls (today's behaviour).
+    /// Resolve the config from env. This is a runtime-inert retained-spec
+    /// helper: invalid combinations degrade to the safe (disabled) default
+    /// with a WARN for direct/test callers, rather than panicking. Actual
+    /// worker startup (`src/main.rs` and `src/bin/ehdb-selfcheck.rs`) now
+    /// fails fast with an error via [`validate_shard_env_from_process`] on
+    /// any invalid `NOETL_SHARD_COUNT` / `NOETL_SHARD_INDEX` (including
+    /// `shard_index >= shard_count`).
     pub fn from_env() -> Self {
         let shard_index = env_u32("NOETL_SHARD_INDEX", 0);
         let shard_count = env_u32("NOETL_SHARD_COUNT", 1).max(1);
@@ -343,9 +358,13 @@ impl AffinityConfig {
         );
 
         // A replica configured for a shard that does not exist in the pool
-        // is a config bug. The server panics; a worker must not (a crashed
-        // worker is worse than an unrouted one), so disable affinity and
-        // keep serving every command.
+        // is a config bug. `AffinityConfig::from_env` is a runtime-inert
+        // retained-spec helper and keeps this fallback (disable affinity,
+        // keep serving) for direct/test callers. Actual worker startup
+        // (`src/main.rs` and `src/bin/ehdb-selfcheck.rs`) now fails fast
+        // with an error via `validate_shard_env_from_process` on any
+        // invalid `NOETL_SHARD_COUNT` / `NOETL_SHARD_INDEX` (including
+        // `shard_index >= shard_count`).
         if shard_count > 1 && shard_index >= shard_count {
             tracing::warn!(
                 shard_index,
