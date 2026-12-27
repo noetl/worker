@@ -1071,8 +1071,8 @@ fn mirror_live_window_inner(env: &EnvMap, payloads: &[serde_json::Value]) -> Pro
 // `NOETL_EHDB_PROJECTION_READ_SOURCE` is `verify` or `tier`, falling back to
 // the incumbent when the tier cannot serve (`wal`, a separate WAL-sourced mode
 // added in ai-meta#265 Phase 3, never falls back to Postgres), and under the
-// from Postgres. `primary` here means "the write path claims authority and
-// says so, verifiably".
+// default `postgres` still answers from Postgres. `primary` here means "the
+// write path claims authority and says so, verifiably".
 // ---------------------------------------------------------------------------
 
 /// One service-resolved projection append's serve verdict. Twin of
