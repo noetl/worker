@@ -18,13 +18,15 @@
 //!   and the EHDB read-models are compared against the materializer's observed
 //!   output for key / value / ordering parity + checkpoint lag.  Reads are
 //!   **never** served from EHDB and the authoritative materializer is untouched.
-//! * `primary` — **EHDB serves the read-models authoritatively** (Phase 9 tier
-//!   2): the read-model queries the control plane makes (`list_executions`,
-//!   per-execution `read_execution_state`, `read_event`) are served by the EHDB
-//!   engine in place of the PostgreSQL materializer, while the served read-models
-//!   are dual-run parity-checked against the incumbent.  [`PRIMARY_SERVE_ACTIVATED`]
-//!   is now `true` so this build *can* serve primary; whether it *does* is a pure
-//!   runtime choice of the `NOETL_EHDB_PROJECTION` flag (see reversibility).
+//! * `primary` — the projection tier's **write** path claims authority
+//!   (ai-meta#265 A2): each service-resolved append consults
+//!   `primary_serve::decide` and reports the verdict.  Wiring that write path
+//!   does not itself make any reader read projections from EHDB.  Reads are a
+//!   separate, server-side switch, `NOETL_EHDB_PROJECTION_READ_SOURCE`
+//!   (`noetl/server`, ai-meta#265 phase B1, shipped in v3.85.0).
+//!   [`PRIMARY_SERVE_ACTIVATED`] is `true`, so this build *can* take the
+//!   primary write-path decision; whether it *does* also depends on the
+//!   runtime `NOETL_EHDB_PROJECTION` flag (see reversibility).
 //!
 //! ## Reversibility (the cutover safety property)
 //!
@@ -32,8 +34,9 @@
 //!
 //! 1. **Runtime flag (operational, instant, no redeploy)** — flip
 //!    `NOETL_EHDB_PROJECTION` from `primary` back to `shadow`/`off` and the
-//!    incumbent (PostgreSQL materializer) is the authoritative read path again
-//!    immediately.  Zero data loss: the primary path only ever materializes into
+//!    worker's primary write-path decision stops immediately.  Server-side
+//!    reads are controlled separately by `NOETL_EHDB_PROJECTION_READ_SOURCE`
+//!    (`postgres` default).  Zero data loss: the primary path only ever materializes into
 //!    the derived EHDB `KeepAll` projection store by consuming already-authored
 //!    events and never mutates/deletes anything the incumbent owns, so the
 //!    incumbent read-models are exactly as they were, and the EHDB store stays
@@ -104,7 +107,9 @@ pub enum ProjectionMode {
     Off,
     /// Dual-materialize into EHDB + compare; never serve reads from it.
     Shadow,
-    /// Serve read-models from EHDB — recognised but not activated this session.
+    /// Write-path primary (ai-meta#265 A2): activated in this build
+    /// ([`PRIMARY_SERVE_ACTIVATED`] is `true`).  Does not by itself serve
+    /// read-models to callers.
     Primary,
 }
 
@@ -819,11 +824,11 @@ pub fn serve_primary_cycle(
 /// inactive.
 ///
 /// Returns `Some(env)` — "windowed-materialize every drained batch" — ONLY when
-/// all of: `NOETL_EHDB_ENABLED` truthy, `NOETL_EHDB_PROJECTION` is `shadow`
-/// (this slice wires the live path for **shadow** only; `off`/`primary` return
-/// `None`), and the resolved contract is a data-plane role
+/// all of: `NOETL_EHDB_ENABLED` truthy, `NOETL_EHDB_PROJECTION` is `shadow` or
+/// `primary` (both arm the live mirror; `off` returns `None`), and the resolved
+/// contract is a data-plane role
 /// (`worker`/`playbook`/`system`) on the bounded `local_reference` runtime with a
-/// log configured.  Every other case (disabled, tier off/primary, control-plane
+/// log configured.  Every other case (disabled, tier off, control-plane
 /// role, malformed contract) returns `None` — a strict no-op hook, byte-identical
 /// to a build without EHDB.
 ///
@@ -842,14 +847,17 @@ pub fn runtime_hook_env(env: &EnvMap) -> Option<EnvMap> {
     // mirrored 30 events, `primary` mirrored 0.  A mode meant to promote the
     // tier instead turned it off, with no signal (noetl/ai-meta#247).
     //
-    // This tier still has NO runtime serve path, so `primary` behaves as
-    // "shadow, and say so".  That is per-tier, not build-wide: the event-log
-    // tier IS wired to serve since ai-meta#257 PR 5/6, and the flip-time signal
-    // says which case a given tier is in (ai-meta#259, where one stale sentence
-    // told operators a serving tier was inert).  `primary_serve::SERVE_WIRED_TIERS`
-    // is the list, and a test re-derives it from these sources so it cannot
-    // drift again.  Arming here is monotonic — it can only add mirroring, never
-    // remove it — so this cannot reduce verification for any configuration.
+    // This hook itself serves no reads: `primary` keeps the live mirror armed,
+    // the same as `shadow`, and `note_primary_selected` reports the flip.  The
+    // projection tier's runtime serve decision lives elsewhere, on the
+    // service-resolved append (`serve_service_append`, ai-meta#265 A2), which
+    // is why `projection` is listed in `primary_serve::SERVE_WIRED_TIERS`
+    // alongside the event-log tier.  That write-path decision does not itself
+    // make any reader read projections from EHDB.  The flip-time signal says
+    // which case a given tier is in (ai-meta#259), and a test re-derives
+    // `SERVE_WIRED_TIERS` from these sources so it cannot drift again.  Arming
+    // here is monotonic — it can only add mirroring, never remove it — so this
+    // cannot reduce verification for any configuration.
     match ProjectionMode::from_env(env) {
         ProjectionMode::Off => return None,
         ProjectionMode::Primary => super::note_primary_selected("projection"),
@@ -1059,9 +1067,10 @@ fn mirror_live_window_inner(env: &EnvMap, payloads: &[serde_json::Value]) -> Pro
 // read projections from EHDB. The incumbent `noetl.projection_snapshot`
 // upsert runs unchanged in every mode. Server-side read-serve arrived in
 // ai-meta#265 phase B1 (`noetl/server`, shipped in v3.85.0):
-// `orch_snapshot::load_latest` resolves from the EHDB projection tier when
-// `NOETL_EHDB_PROJECTION_READ_SOURCE` is `verify` or `tier` (with `wal` as a
-// separate WAL-fold mode), and under the default `postgres` still answers
+// `orch_snapshot::load_latest` may resolve from the EHDB projection tier when
+// `NOETL_EHDB_PROJECTION_READ_SOURCE` is `verify` or `tier`, falling back to
+// the incumbent when the tier cannot serve (`wal`, a separate WAL-sourced mode
+// added in ai-meta#265 Phase 3, never falls back to Postgres), and under the
 // from Postgres. `primary` here means "the write path claims authority and
 // says so, verifiably".
 // ---------------------------------------------------------------------------

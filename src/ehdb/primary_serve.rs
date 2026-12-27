@@ -128,9 +128,11 @@ pub fn decide(
 /// **write** path consults [`decide`] and reports the verdict, and wiring that
 /// write path did not by itself give the tier a reader. Server-side read-serve
 /// arrived in #265 phase B1 (`noetl/server`, shipped in v3.85.0):
-/// `orch_snapshot::load_latest` resolves snapshots from the EHDB projection
-/// tier when `NOETL_EHDB_PROJECTION_READ_SOURCE` is `verify` or `tier` (with
-/// `wal` as a separate WAL-fold mode), while the default `postgres` still
+/// `orch_snapshot::load_latest` may resolve snapshots from the EHDB projection
+/// tier when `NOETL_EHDB_PROJECTION_READ_SOURCE` is `verify` or `tier`,
+/// falling back to the incumbent `noetl.projection_snapshot` when the tier
+/// cannot serve.  `wal`, a separate WAL-sourced mode added in ai-meta#265
+/// Phase 3, never falls back to Postgres.  The default `postgres` still
 /// answers from `noetl.projection_snapshot`.
 /// Membership here means "the flag is not inert", which is exactly the question
 /// #259 was about; it does not mean "the incumbent has been replaced".
