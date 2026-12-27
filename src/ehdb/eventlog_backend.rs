@@ -121,6 +121,9 @@ fn env_u32(env: &EnvMap, key: &str, default: u32) -> u32 {
 /// [`crate::sharding::AffinityConfig::from_env`]. An out-of-range index degrades
 /// to the single-owner default (owns every execution) rather than erroring —
 /// correctness never depends on the partition; a single writer is always safe.
+/// Process-level startup validation
+/// (`crate::sharding::validate_shard_env_from_process`) rejects invalid
+/// `NOETL_SHARD_COUNT`/`NOETL_SHARD_INDEX` before runtime.
 pub fn ownership_from_env(env: &EnvMap) -> ShardOwnership {
     let shard_index = env_u32(env, WORKER_SHARD_INDEX_ENV, 0);
     let shard_count = env_u32(env, WORKER_SHARD_COUNT_ENV, 1).max(1);

@@ -69,6 +69,102 @@ use twox_hash::XxHash64;
 /// assignment; see the server module docs.
 const SHARD_HASH_SEED: u64 = 0;
 
+/// Fixed partition count used by `noetl/server`'s two-level mapping
+/// `(xxh64 % PARTITION_COUNT) % shard_count`. Must match `noetl/server`'s
+/// `sharding::PARTITION_COUNT` (`4096`). This worker (and EHDB) map with
+/// `xxh64 % shard_count`; the two agree for every hash iff `shard_count`
+/// is a positive divisor of this value.
+pub const PARTITION_COUNT: u32 = 4096;
+
+/// Whether `shard_count` can be used without diverging from the server's
+/// partition-table mapping.
+///
+/// True exactly when `shard_count` is a positive divisor of
+/// [`PARTITION_COUNT`] (`0` is not). Powers of two in `1..=4096` are the
+/// legal values.
+pub fn partition_compatible(shard_count: u32) -> bool {
+    shard_count != 0 && PARTITION_COUNT.is_multiple_of(shard_count)
+}
+
+/// A `NOETL_SHARD_INDEX` / `NOETL_SHARD_COUNT` pair that passed
+/// [`validate_shard_env`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ValidatedShardEnv {
+    /// `0..shard_count-1` — which shard this replica owns.
+    pub shard_index: u32,
+    /// Total shard count; a positive divisor of [`PARTITION_COUNT`].
+    pub shard_count: u32,
+}
+
+/// Parse a shard env value the same way
+/// `ehdb::eventlog_backend`'s `env_u32` does: unset or whitespace-only
+/// yields `default`; otherwise the value is trimmed, then parsed as `u32`.
+fn parse_shard_u32(var: &str, raw: Option<&str>, default: u32) -> anyhow::Result<u32> {
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    if raw.trim().is_empty() {
+        return Ok(default);
+    }
+    raw.trim()
+        .parse::<u32>()
+        .map_err(|_| anyhow::anyhow!("{var} is not a valid unsigned integer; got {raw:?}"))
+}
+
+/// Validate `NOETL_SHARD_COUNT` / `NOETL_SHARD_INDEX` without reading the
+/// process environment.
+///
+/// Unset or empty/whitespace-only values default to `shard_count = 1`,
+/// `shard_index = 0`. Non-empty values are trimmed before parsing, matching
+/// `ehdb::eventlog_backend`'s `env_u32`. Checks run in this order (matching
+/// `noetl/server` PR #666): count `== 0`, then [`partition_compatible`],
+/// then `shard_index >= shard_count`.
+pub fn validate_shard_env(
+    shard_count: Option<&str>,
+    shard_index: Option<&str>,
+) -> anyhow::Result<ValidatedShardEnv> {
+    let shard_count = parse_shard_u32("NOETL_SHARD_COUNT", shard_count, 1)?;
+    let shard_index = parse_shard_u32("NOETL_SHARD_INDEX", shard_index, 0)?;
+
+    if shard_count == 0 {
+        anyhow::bail!("NOETL_SHARD_COUNT must be >= 1; got 0");
+    }
+    if !partition_compatible(shard_count) {
+        anyhow::bail!(
+            "NOETL_SHARD_COUNT {shard_count} is not a positive divisor of the partition count 4096; it must be a power of two up to 4096 (1, 2, 4, ..., 4096)"
+        );
+    }
+    if shard_index >= shard_count {
+        anyhow::bail!(
+            "NOETL_SHARD_INDEX {shard_index} >= NOETL_SHARD_COUNT {shard_count}; shard_index must be in 0..shard_count"
+        );
+    }
+    Ok(ValidatedShardEnv {
+        shard_index,
+        shard_count,
+    })
+}
+
+/// Read `NOETL_SHARD_COUNT` / `NOETL_SHARD_INDEX` from the process
+/// environment and [`validate_shard_env`] them.
+///
+/// A var set to non-UTF-8 bytes is an error; it is not treated as unset.
+pub fn validate_shard_env_from_process() -> anyhow::Result<ValidatedShardEnv> {
+    let shard_count = utf8_env("NOETL_SHARD_COUNT")?;
+    let shard_index = utf8_env("NOETL_SHARD_INDEX")?;
+    validate_shard_env(shard_count.as_deref(), shard_index.as_deref())
+}
+
+fn utf8_env(key: &str) -> anyhow::Result<Option<String>> {
+    match std::env::var_os(key) {
+        None => Ok(None),
+        Some(value) => value
+            .into_string()
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("{key} is set to a non-UTF-8 value")),
+    }
+}
+
 /// The synthetic step name the server assigns to the control-plane drive
 /// command (`system/orchestrate` wasm dispatch). Mirrors
 /// `crate::executor::command::ORCHESTRATE_STEP_NAME`; the drift guard is
@@ -431,6 +527,161 @@ mod tests {
         for count in hits {
             assert!(count > 40, "uneven distribution: {hits:?}");
         }
+    }
+
+    fn validated(count: Option<&str>, index: Option<&str>) -> ValidatedShardEnv {
+        validate_shard_env(count, index).expect("valid shard env")
+    }
+
+    fn err_msg(count: Option<&str>, index: Option<&str>) -> String {
+        validate_shard_env(count, index)
+            .expect_err("invalid shard env")
+            .to_string()
+    }
+
+    #[test]
+    fn validate_shard_env_defaults_when_unset_empty_or_whitespace() {
+        let want = ValidatedShardEnv {
+            shard_index: 0,
+            shard_count: 1,
+        };
+        assert_eq!(validated(None, None), want);
+        assert_eq!(validated(Some(""), Some("")), want);
+        assert_eq!(validated(Some("   "), Some("\t")), want);
+        assert_eq!(validated(Some(""), None), want);
+        assert_eq!(validated(None, Some("  ")), want);
+    }
+
+    #[test]
+    fn validate_shard_env_accepts_every_power_of_two_up_to_partition_count() {
+        let mut accepted = 0;
+        for exp in 0..=12 {
+            let n = 1u32 << exp;
+            let n_str = n.to_string();
+            let last = (n - 1).to_string();
+            assert_eq!(
+                validated(Some(&n_str), Some("0")),
+                ValidatedShardEnv {
+                    shard_index: 0,
+                    shard_count: n,
+                },
+                "index 0 of {n}"
+            );
+            assert_eq!(
+                validated(Some(&n_str), Some(&last)),
+                ValidatedShardEnv {
+                    shard_index: n - 1,
+                    shard_count: n,
+                },
+                "index {} of {n}",
+                n - 1
+            );
+            accepted += 1;
+        }
+        assert_eq!(accepted, 13);
+        assert_eq!(1u32 << 12, PARTITION_COUNT);
+    }
+
+    #[test]
+    fn validate_shard_env_rejects_counts_that_do_not_divide_partition_count() {
+        for bad in [3u32, 5, 6, 7, 12, 100, 1000, 4095, 4097, 8192, u32::MAX] {
+            let msg = err_msg(Some(&bad.to_string()), Some("0"));
+            assert!(
+                msg.contains("NOETL_SHARD_COUNT"),
+                "NOETL_SHARD_COUNT={bad}: {msg}"
+            );
+            assert!(msg.contains("4096"), "NOETL_SHARD_COUNT={bad}: {msg}");
+            assert!(
+                msg.contains(&bad.to_string()),
+                "NOETL_SHARD_COUNT={bad}: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_shard_env_rejects_zero_non_numeric_negative_and_overflow() {
+        let zero = err_msg(Some("0"), Some("0"));
+        assert_eq!(zero, "NOETL_SHARD_COUNT must be >= 1; got 0");
+
+        for (count, index) in [
+            (Some("abc"), Some("0")),
+            (Some("-1"), Some("0")),
+            (Some("999999999999"), Some("0")),
+            (Some("2"), Some("abc")),
+            (Some("2"), Some("-1")),
+            (Some("2"), Some("999999999999")),
+        ] {
+            let msg = err_msg(count, index);
+            let bad_var = if count == Some("2") {
+                "NOETL_SHARD_INDEX"
+            } else {
+                "NOETL_SHARD_COUNT"
+            };
+            let raw = if count == Some("2") {
+                index.unwrap()
+            } else {
+                count.unwrap()
+            };
+            assert!(msg.contains(bad_var), "{msg}");
+            assert!(msg.contains(raw), "{msg}");
+        }
+    }
+
+    #[test]
+    fn validate_shard_env_rejects_index_at_or_above_count() {
+        let unset_count = err_msg(None, Some("1"));
+        assert_eq!(
+            unset_count,
+            "NOETL_SHARD_INDEX 1 >= NOETL_SHARD_COUNT 1; shard_index must be in 0..shard_count"
+        );
+
+        let index_eq_count = err_msg(Some("2"), Some("2"));
+        assert_eq!(
+            index_eq_count,
+            "NOETL_SHARD_INDEX 2 >= NOETL_SHARD_COUNT 2; shard_index must be in 0..shard_count"
+        );
+    }
+
+    #[test]
+    fn validate_shard_env_checks_zero_then_divisor_then_index() {
+        let zero = err_msg(Some("0"), Some("5"));
+        assert_eq!(zero, "NOETL_SHARD_COUNT must be >= 1; got 0");
+
+        let divisor = err_msg(Some("3"), Some("5"));
+        assert!(divisor.contains("NOETL_SHARD_COUNT"), "{divisor}");
+        assert!(divisor.contains("4096"), "{divisor}");
+        assert!(
+            !divisor.contains("shard_index must be in"),
+            "count=3 index=5 must report the 4096-divisor error, not index range: {divisor}"
+        );
+    }
+
+    #[test]
+    fn incompatible_count_error_names_the_env_var_and_partition_count() {
+        let msg = err_msg(Some("3"), Some("0"));
+        assert!(msg.contains("NOETL_SHARD_COUNT"), "{msg}");
+        assert!(msg.contains("4096"), "{msg}");
+    }
+
+    #[test]
+    fn partition_compatible_rejects_zero() {
+        assert!(!partition_compatible(0));
+    }
+
+    #[test]
+    fn padded_numeric_values_match_eventlog_backend_env_u32_trimming() {
+        // `ehdb::eventlog_backend::env_u32` trims before parse, so `" 2 "`
+        // is shard_count 2 there. Startup validation must agree.
+        assert_eq!(
+            validated(Some(" 2 "), Some(" 1 ")),
+            ValidatedShardEnv {
+                shard_index: 1,
+                shard_count: 2,
+            }
+        );
+        let padded_bad = err_msg(Some(" 3 "), Some("0"));
+        assert!(padded_bad.contains("NOETL_SHARD_COUNT"), "{padded_bad}");
+        assert!(padded_bad.contains("4096"), "{padded_bad}");
     }
 
     fn cfg(index: u32, count: u32, enabled: bool) -> AffinityConfig {

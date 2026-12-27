@@ -66,6 +66,16 @@ async fn run(
     // scrub above already removed it.
     let config = WorkerConfig::from_env()?;
 
+    // Fail fast on a NOETL_SHARD_COUNT that would make this worker disagree
+    // with noetl/server's (xxh64 % 4096) % n mapping. Covers both command
+    // mode and WORKER_MODE=subscription, regardless of the EHDB backend.
+    let shard = noetl_worker::sharding::validate_shard_env_from_process()?;
+    tracing::info!(
+        shard_index = shard.shard_index,
+        shard_count = shard.shard_count,
+        "shard configuration validated"
+    );
+
     // Handle shutdown signals.  Kubernetes terminates pods with SIGTERM, so
     // the continuous subscription runtime must drain + deactivate on SIGTERM
     // (not only SIGINT/ctrl_c) — otherwise a rollout / scale-down SIGKILLs it
