@@ -19,11 +19,14 @@ pub struct WorkerConfig {
     ///
     /// Unset by default after the internal NATS bus was deleted
     /// (noetl/ai-meta#212): [`WorkerConfig::from_env`] stores an empty
-    /// string rather than `nats://localhost:4222`.  Remaining readers are
-    /// opt-in — the subscription spool's `nats_object` backend,
-    /// materializer / state-builder paths that still accept an explicit
-    /// `nats` source, and the executor rehydrate-on-miss path.
-    /// [`Default`] still uses the historical localhost URL for tests.
+    /// string rather than `nats://localhost:4222`.  Remaining readers of
+    /// this field are opt-in: [`crate::materializer::MaterializerConfig::from_env`],
+    /// [`crate::result_materializer::ResultMaterializerConfig::from_env`],
+    /// [`crate::state_materializer::StateMaterializerConfig::from_env`],
+    /// [`crate::state_builder::DrainConfig::from_env`], the executor
+    /// rehydrate-on-miss path, and the subscription spool's `nats_object`
+    /// backend.  [`Default`] still uses the historical localhost URL for
+    /// tests.
     pub nats_url: String,
 
     /// Legacy NATS stream name (`NATS_STREAM`, default `noetl_commands`).
@@ -45,9 +48,10 @@ pub struct WorkerConfig {
     /// Retained on [`WorkerConfig`].  The live command path no longer
     /// subscribes to it.  [`WorkerConfig::from_env`] still loads it, and
     /// uses it as the fallback for [`Self::nats_filter_subject`] when
-    /// `NOETL_FEED_FILTER_SUBJECT` is unset — a bare subject from which
-    /// pool routing cannot resolve, so the worker refuses to start
-    /// (noetl/ai-meta#218).
+    /// `NOETL_FEED_FILTER_SUBJECT` is unset or blank.  The default
+    /// `noetl.commands` is a bare subject from which pool routing cannot
+    /// resolve, so the worker refuses to start (noetl/ai-meta#218); a
+    /// non-default value such as `noetl.commands.shared.>` would resolve.
     pub nats_subject: String,
 
     /// Routing filter subject — the EHDB pool-routing input
@@ -92,8 +96,10 @@ impl WorkerConfig {
         // named a broker that is not there and cannot be there — every consumer
         // that took it got a connect failure at best, and at worst sat retrying
         // against localhost while looking healthy.  Unset now means unset: the
-        // remaining readers are opt-in (the subscription spool's `nats_object`
-        // backend and the state-builder rehydrate path), and they fail visibly
+        // remaining readers are opt-in (`MaterializerConfig::from_env`,
+        // `ResultMaterializerConfig::from_env`, `StateMaterializerConfig::from_env`,
+        // `DrainConfig::from_env`, the executor rehydrate-on-miss path, and the
+        // subscription spool's `nats_object` backend), and they fail visibly
         // on an empty URL instead of silently on a phantom one.
         let nats_url = std::env::var("NATS_URL").unwrap_or_default();
 
@@ -105,9 +111,11 @@ impl WorkerConfig {
 
         // `NATS_SUBJECT` is still loaded (default `noetl.commands`) as a
         // legacy field.  The routing filter is read from
-        // `NOETL_FEED_FILTER_SUBJECT` below.  Falling back to this bare
-        // subject makes `segment_from_filter` yield `None`, and the
-        // worker then refuses to start (noetl/ai-meta#218).
+        // `NOETL_FEED_FILTER_SUBJECT` below, and falls back to this value
+        // when that env var is unset or blank.  The default bare subject
+        // makes `segment_from_filter` yield `None`, and the worker then
+        // refuses to start (noetl/ai-meta#218); a non-default
+        // `NATS_SUBJECT=noetl.commands.shared.>` would resolve to `shared`.
         let nats_subject =
             std::env::var("NATS_SUBJECT").unwrap_or_else(|_| "noetl.commands".to_string());
 
