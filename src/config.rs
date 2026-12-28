@@ -15,34 +15,52 @@ pub struct WorkerConfig {
     /// Control plane server URL.
     pub server_url: String,
 
-    /// NATS server URL.
+    /// Optional NATS URL (`NATS_URL`).
+    ///
+    /// Unset by default after the internal NATS bus was deleted
+    /// (noetl/ai-meta#212): [`WorkerConfig::from_env`] stores an empty
+    /// string rather than `nats://localhost:4222`.  Remaining readers are
+    /// opt-in — the subscription spool's `nats_object` backend,
+    /// materializer / state-builder paths that still accept an explicit
+    /// `nats` source, and the executor rehydrate-on-miss path.
+    /// [`Default`] still uses the historical localhost URL for tests.
     pub nats_url: String,
 
-    /// NATS stream name.
+    /// Legacy NATS stream name (`NATS_STREAM`, default `noetl_commands`).
+    ///
+    /// Retained on [`WorkerConfig`] after the command-bus NATS path was
+    /// deleted (noetl/ai-meta#212).  Nothing in this crate reads the field
+    /// except config construction and test fixtures.
     pub nats_stream: String,
 
-    /// NATS consumer name.
+    /// Legacy NATS consumer name (`NATS_CONSUMER`, default `worker-pool`).
+    ///
+    /// Retained on [`WorkerConfig`] after the command-bus NATS path was
+    /// deleted (noetl/ai-meta#212).  Nothing in this crate reads the field
+    /// except config construction and test fixtures.
     pub nats_consumer: String,
 
-    /// Base NATS subject the publisher writes command notifications to.
+    /// Legacy NATS subject (`NATS_SUBJECT`, default `noetl.commands`).
     ///
-    /// Defaults to `noetl.commands`.  Per noetl/ai-meta#42 PR-3 this
-    /// is now env-driven (`NATS_SUBJECT`) so the deployment yaml can
-    /// override it independently of the stream + consumer names.  The
-    /// stream is widened to accept both this bare subject AND the
-    /// hierarchical wildcard `<subject>.>` (matches the Python PR-2a).
+    /// Retained on [`WorkerConfig`].  The live command path no longer
+    /// subscribes to it.  [`WorkerConfig::from_env`] still loads it, and
+    /// uses it as the fallback for [`Self::nats_filter_subject`] when
+    /// `NOETL_FEED_FILTER_SUBJECT` is unset — a bare subject from which
+    /// pool routing cannot resolve, so the worker refuses to start
+    /// (noetl/ai-meta#218).
     pub nats_subject: String,
 
-    /// JetStream consumer-side filter subject.  Per noetl/ai-meta#42
-    /// PR-3, the worker subscribes to commands matching this filter.
-    /// Default = `nats_subject` (the bare subject — today's
-    /// behaviour, no change).  PR-4 sets this to
-    /// `noetl.commands.shared.>` via the Rust worker's deployment
-    /// env so the Rust pool only sees shared-segment commands.
-    /// The routing filter subject.  Sourced from `NOETL_FEED_FILTER_SUBJECT`
-    /// (falling back to the legacy `NATS_FILTER_SUBJECT` for one release).
-    /// Despite the field name it is the **EHDB** pool-routing input — see
-    /// [`WorkerConfig::from_env`] and noetl/ai-meta#218.
+    /// Routing filter subject — the EHDB pool-routing input
+    /// (noetl/ai-meta#218).
+    ///
+    /// Sourced from `NOETL_FEED_FILTER_SUBJECT`.  The legacy
+    /// `NATS_FILTER_SUBJECT` fallback is gone.  When unset or blank,
+    /// [`WorkerConfig::from_env`] falls back to [`Self::nats_subject`]
+    /// (default `noetl.commands`).  With the default bare subject,
+    /// `segment_from_filter` yields `None` and the worker refuses to
+    /// start rather than silently joining `shared`.  Despite the field
+    /// name it is not a JetStream consumer filter — see
+    /// [`WorkerConfig::from_env`].
     pub nats_filter_subject: String,
 
     /// Heartbeat interval.
@@ -85,11 +103,11 @@ impl WorkerConfig {
         let nats_consumer =
             std::env::var("NATS_CONSUMER").unwrap_or_else(|_| "worker-pool".to_string());
 
-        // PR-3 of noetl/ai-meta#42: subject + filter_subject become
-        // env-driven so the deployment yaml can point the Rust pool
-        // at `noetl.commands.shared.>` without code change.  Default
-        // for the filter is the bare subject — preserves today's
-        // single-consumer behaviour.
+        // `NATS_SUBJECT` is still loaded (default `noetl.commands`) as a
+        // legacy field.  The routing filter is read from
+        // `NOETL_FEED_FILTER_SUBJECT` below.  Falling back to this bare
+        // subject makes `segment_from_filter` yield `None`, and the
+        // worker then refuses to start (noetl/ai-meta#218).
         let nats_subject =
             std::env::var("NATS_SUBJECT").unwrap_or_else(|_| "noetl.commands".to_string());
 
@@ -181,9 +199,11 @@ mod tests {
 
     #[test]
     fn test_default_subject_and_filter_match() {
-        // Backward compat: with no env override, `nats_filter_subject`
-        // equals `nats_subject` so the worker keeps subscribing to
-        // the bare subject (today's behaviour).  Noetl/ai-meta#42 PR-3.
+        // `Default` still sets `nats_filter_subject` equal to
+        // `nats_subject` (`noetl.commands`).  That equality is a
+        // Default-impl invariant for tests, not live subscribe
+        // behaviour: a worker started from that bare filter cannot
+        // resolve a pool and refuses to start (noetl/ai-meta#218).
         let config = WorkerConfig::default();
         assert_eq!(config.nats_subject, "noetl.commands");
         assert_eq!(config.nats_filter_subject, config.nats_subject);
