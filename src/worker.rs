@@ -32,15 +32,16 @@ pub struct Worker {
     /// the seal usually lost.
     writer_shutdowns: Vec<crate::graceful::WriterShutdown>,
 
-    /// Pull-model command source — NATS JetStream (default) or the EHDB command
-    /// bus (`NOETL_COMMAND_BUS=ehdb`, noetl/ai-meta#194 L1 T4).  Behind a `Mutex`
-    /// so `process_commands` (which takes `&self`) can call `next()` (which takes
+    /// Pull-model command source — the EHDB command bus, the only remaining
+    /// command transport (noetl/ai-meta#212).  `NOETL_COMMAND_BUS` is required
+    /// with no default (noetl/ai-meta#243).  Behind a `Mutex` so
+    /// `process_commands` (which takes `&self`) can call `next()` (which takes
     /// `&mut self`).
     source: Arc<Mutex<crate::command_bus::WorkerCommandSource>>,
 
     /// Control plane HTTP client — used by Worker for register /
     /// deregister / heartbeat / set_variable paths that aren't part
-    /// of the pull-loop.  `NatsCommandSource` owns its own clone for
+    /// of the pull-loop.  `EhdbCommandSource` owns its own clone for
     /// the `claim_command` calls inside `next()`.
     client: ControlPlaneClient,
 
@@ -207,14 +208,11 @@ impl Worker {
             writer_shutdowns.push(shutdown);
         }
 
-        // Select the command source by mode.  `ehdb` claims over the network from
-        // the shard coordinator (competing across replicas) and creates NO NATS
-        // subscriber (supports the NATS-deleted end state); every other mode is
-        // the unchanged NATS durable pull consumer.
-        // The EHDB bus is the only command transport (noetl/ai-meta#212). A
-        // mode that selects anything else is a hard error rather than a silent
-        // fall-through, because a worker that starts without a command source
-        // looks healthy and claims nothing.
+        // The EHDB bus is the only command transport (noetl/ai-meta#212). `ehdb`
+        // claims over the network from the shard coordinator (competing across
+        // replicas). A mode that selects anything else is a hard error rather
+        // than a silent fall-through, because a worker that starts without a
+        // command source looks healthy and claims nothing.
         if !cmdbus.mode.consumes_ehdb() {
             anyhow::bail!(
                 "NOETL_COMMAND_BUS={:?} selects a transport that no longer exists — set \
@@ -733,16 +731,19 @@ impl Worker {
     ///
     /// R-1.2 PR-2d-2: rewritten to drive through the
     /// `noetl_executor::worker::source::CommandSource` trait
-    /// (`source.next()` + `source.ack()` / `source.nack()`) instead of
-    /// inline `subscriber.receive()` + `client.claim_command()` +
-    /// `subscriber.ack()` calls.  The four `ClaimOutcome` variants
-    /// map 1:1 onto the worker's pre-PR-2d-2 control flow.
+    /// (`source.next()` + `source.ack()` / `source.nack()`).  The live
+    /// source is [`crate::command_bus::WorkerCommandSource`] wrapping
+    /// [`crate::command_bus::EhdbCommandSource`].  The four `ClaimOutcome`
+    /// variants map 1:1 onto the worker's pre-PR-2d-2 control flow.
     async fn process_commands(&self) -> Result<()> {
-        // noetl/ai-meta#163: bounded exponential backoff shared across the loop's
-        // in-process NATS reconnects.  Reset to the floor after every healthy pull
-        // so a single recovered blip doesn't leave the next reconnect starting from
-        // a stretched backoff, but a *flapping* reconnect that never recovers still
-        // walks the backoff up to the 10s ceiling.
+        // noetl/ai-meta#163: bounded exponential backoff for errors this loop
+        // actually sees.  Claim-connection failures (connect / `claim_next`) are
+        // retried inside `EhdbCommandSource::next()` and never reach here.  The
+        // `Err`s `next()` returns are notification decode errors and control-plane
+        // `claim_outcome` errors; ack/nack failures are handled after a successful
+        // pull.  Reset to the floor after every healthy pull, so an ack/nack
+        // disconnect that follows that pull sleeps at the 250 ms floor.  Only
+        // consecutive `next()` `Err`s climb toward the 10s ceiling.
         let mut reconnect_backoff = crate::state_builder::REBUILD_BACKOFF_MIN;
         // Separate from `reconnect_backoff` on purpose (noetl/ai-meta#244).
         // That one tracks CONNECTION health and resets on a healthy pull; a
@@ -768,13 +769,14 @@ impl Worker {
             // for the duration of `next()` + the corresponding ack /
             // nack; dispatch happens after the lock is released.
             //
-            // noetl/ai-meta#163: a pull error is NO LONGER propagated (which used
-            // to `exit(1)` the worker and rely on a k8s crash-restart + full WAL
-            // replay).  A hard NATS disconnect (e.g. `nats-0` pod delete) is
-            // detected here and healed in-process by rebuilding the subscriber with
-            // backoff; a non-disconnect blip takes a brief backoff and retries.
-            // Either way the loop keeps running — the durable consumer's server-side
-            // cursor is untouched, so nothing is replayed or skipped.
+            // noetl/ai-meta#163: a `next()` error is NO LONGER propagated (which
+            // used to `exit(1)` the worker and rely on a k8s crash-restart + full
+            // WAL replay).  Claim-connection disconnects never arrive here:
+            // `EhdbCommandSource::next()` retries connect and `claim_next`
+            // failures internally.  The errors classified here are decode or
+            // control-plane claim errors from `next()`.  A disconnect-class
+            // match backs off; a non-disconnect blip takes a brief backoff and
+            // retries.  Either way the loop keeps running.
             let pulled = {
                 let mut source = self.source.lock().await;
                 source.next().await
@@ -793,10 +795,10 @@ impl Worker {
             };
 
             let Some(Pulled { outcome, ack }) = pulled else {
-                // Source exhausted (local-mode playbook complete);
-                // long-running NATS source never returns None in
-                // normal operation but we tolerate it for testability
-                // and the brief gap when no messages are queued.
+                // Source exhausted, or a draining EHDB source answering
+                // `None` instead of parking (noetl/ai-meta#511).  An idle
+                // EHDB claim loop parks inside `next()` and does not
+                // return `None`; we still tolerate it for testability.
                 drop(permit);
                 // A draining source answers `None` instead of parking.
                 if self.draining() {
@@ -819,7 +821,7 @@ impl Worker {
                     );
 
                     // noetl/ai-meta#53 Gap 1: extract the publishing
-                    // server's URL from the NATS notification BEFORE
+                    // server's URL from the command notification BEFORE
                     // we hand the ack back to the source (which owns
                     // the handle).  The dispatch task uses this to
                     // route lifecycle events back to the server that
@@ -831,11 +833,14 @@ impl Worker {
 
                     // Ack the source handle now that we own the command; dispatch
                     // happens off the pull loop.  noetl/ai-meta#163: the claim (in
-                    // `next()`) is the execution commitment, not the NATS ack — so
-                    // even if the ack fails (connection dropped between claim and
-                    // ack) we STILL dispatch the claimed command below, then heal
-                    // the connection.  A failed ack leaves the notification
-                    // unacked → JetStream redelivers it → re-claim returns
+                    // `next()`) is the execution commitment, not the EHDB ack — so
+                    // even if the ack fails we STILL dispatch the claimed command
+                    // below, then take a brief backoff.  Pull and ack use separate
+                    // connections: a failed ack drops only `ack_conn`, which
+                    // `ack_client()` redials lazily on the next ack/nack.  Nothing
+                    // redials during the sleep, and the pull connection is
+                    // unaffected.  A failed ack leaves the claim unacked → the
+                    // coordinator redelivers after ack_wait → re-claim returns
                     // `AlreadyClaimed` → ack + skip (no double execution; the DB
                     // claim is the exactly-once gate).
                     let ack_err = {
@@ -959,8 +964,10 @@ impl Worker {
                     });
 
                     // The claimed command is now dispatching regardless; if its ack
-                    // failed the connection is suspect — heal it in-process
-                    // (noetl/ai-meta#163) so the next pull works.
+                    // failed, take a brief backoff (noetl/ai-meta#163).  The ack
+                    // connection was dropped and is redialled lazily on the next
+                    // ack/nack; the pull connection is separate and was never
+                    // blocked.
                     if let Some(e) = ack_err {
                         self.on_loop_error("ack", &e, &mut reconnect_backoff).await;
                     }
@@ -988,8 +995,10 @@ impl Worker {
                     drop(permit);
 
                     // noetl/ai-meta#163: a failed ack here just leaves the
-                    // notification to redeliver (harmless — it re-claims to
-                    // `AlreadyClaimed` again); heal the connection so pulls resume.
+                    // claim to redeliver after ack_wait (harmless — it re-claims
+                    // to `AlreadyClaimed` again).  Brief backoff; the ack
+                    // connection was dropped and is redialled lazily on the next
+                    // ack/nack, while the pull connection is separate.
                     if let Some(e) = ack_err {
                         self.on_loop_error("ack", &e, &mut reconnect_backoff).await;
                     }
@@ -1082,15 +1091,21 @@ impl Worker {
         Ok(())
     }
 
-    /// React to an error on the command loop's NATS path (noetl/ai-meta#163).
+    /// React to an error on the command loop's claim path (noetl/ai-meta#163).
     ///
     /// `op` is the operation that failed (`pull` / `ack` / `nack`) — used as the
-    /// reconnect metric's `reason` label.  A hard-disconnect-class error rebuilds
-    /// the subscriber in-process with bounded backoff (recovering from a `nats-0`
-    /// bounce without a pod restart); a non-disconnect transient error takes a
-    /// brief backoff and lets the caller retry (the durable consumer redelivers
-    /// any unacked notification, so nothing is lost).  Never returns an error —
-    /// the loop must not `exit(1)` on a NATS blip.
+    /// reconnect metric's `reason` label.  Claim-connection failures never reach
+    /// this helper: `EhdbCommandSource::next()` retries those internally.  A
+    /// disconnect-class error from `next()` (decode / control-plane claim) or
+    /// from ack/nack backs off; consecutive `next()` `Err`s climb toward the 10s
+    /// ceiling, while an ack/nack failure follows a successful pull that just
+    /// reset the backoff to the 250 ms floor.  Pull and ack use separate
+    /// connections: a failed ack/nack drops only `ack_conn`, which is redialled
+    /// lazily on the next ack/nack — nothing redials during the sleep, and the
+    /// pull connection is unaffected.  A non-disconnect transient error takes a
+    /// brief backoff and lets the caller retry (an unacked EHDB claim
+    /// redelivers after ack_wait, so nothing is lost).  Never returns an error —
+    /// the loop must not `exit(1)` on a transport blip.
     async fn on_loop_error<E: std::fmt::Display>(
         &self,
         op: &str,
@@ -1099,8 +1114,10 @@ impl Worker {
     ) {
         match classify_loop_error(err) {
             LoopAction::Reconnect => {
-                // The EHDB claim client redials itself on error, so there is no
-                // subscriber to rebuild here — back off and let it reconnect.
+                // Brief backoff only.  Ack/nack failures drop `ack_conn`, which
+                // redials lazily on the next ack/nack; claim-connection failures
+                // are retried inside `EhdbCommandSource::next()`.  Nothing
+                // redials during this sleep.
                 crate::metrics::record_command_loop_reconnect(op);
                 tracing::warn!(
                     op,
@@ -1112,7 +1129,7 @@ impl Worker {
             }
             LoopAction::Backoff => {
                 // Not a disconnect (e.g. a transient control-plane claim blip).
-                // Don't churn the NATS connection; brief backoff and retry.
+                // Don't treat it as a claim-connection loss; brief backoff and retry.
                 tracing::warn!(
                     op,
                     error = %crate::scrub::scrub_urls_in_text(&err.to_string()),
@@ -1124,33 +1141,40 @@ impl Worker {
     }
 }
 
-/// Control-loop reaction to a NATS-path error (noetl/ai-meta#163).
+/// Control-loop reaction to a command-path error (noetl/ai-meta#163).
 #[derive(Debug, PartialEq, Eq)]
 enum LoopAction {
-    /// Hard disconnect — rebuild the subscriber in-process with backoff.
+    /// Hard disconnect — back off.  Ack/nack failures drop `ack_conn` for a
+    /// later lazy redial; `next()` claim-connection failures never reach here.
     Reconnect,
-    /// Transient non-disconnect blip — brief backoff, then retry (no rebuild).
+    /// Transient non-disconnect blip — brief backoff, then retry.
     Backoff,
 }
 
-/// True when a command-loop pull/ack/nack error indicates the NATS connection or
-/// consumer is gone (hard disconnect: `nats-0` pod delete, connection reset,
-/// orphaned consumer) rather than a transient application-level failure (e.g. a
-/// control-plane HTTP claim blip).  Reuses the state-builder's consumer-dead
-/// signatures (noetl/ai-meta#161) and adds the subscriber's own NATS-layer error
-/// wrappers plus raw connection-loss signatures a full client disconnect surfaces.
+/// True when a command-loop pull/ack/nack error indicates the claim transport
+/// is gone (hard disconnect: connection reset, connection closed, orphaned
+/// consumer signatures) rather than a transient application-level failure
+/// (e.g. a control-plane HTTP claim blip).  Reuses the state-builder's
+/// consumer-dead signatures (noetl/ai-meta#161) and still matches the
+/// historical NATS-era pull/ack/nack wrapper strings plus raw connection-loss
+/// signatures a full client disconnect surfaces.  The live source is EHDB
+/// (`EhdbCommandSource`); the matcher keeps those historical prefixes so the
+/// classifier and its unit tests stay aligned.  Live EHDB ack/nack errors are
+/// wrapped with `EHDB ack failed:` / `EHDB nack failed:`, which match none of
+/// those historical prefixes, so they classify as a disconnect only when the
+/// inner error text matches a raw transport signature (e.g. "connection reset").
 ///
 /// Deliberately does NOT match bare control-plane HTTP failures ("error sending
 /// request", "connection refused" to the server) so a server-side outage does not
-/// trigger a NATS reconnect storm — those take the brief-backoff path and let the
-/// durable consumer redeliver.
+/// trigger a disconnect-class reconnect storm — those take the brief-backoff
+/// path and let an unacked claim redeliver.
 fn is_nats_disconnect<E: std::fmt::Display>(err: &E) -> bool {
     if crate::state_builder::is_consumer_dead(err) {
         return true;
     }
     let s = err.to_string().to_ascii_lowercase();
-    // The subscriber wraps every NATS-layer failure with these prefixes; a hard
-    // disconnect on the pull / receive / ack / nack path surfaces here.
+    // Historical NATS-era pull/ack/nack wrappers the matcher still recognises,
+    // plus any live error that happens to carry the same prefixes.
     s.contains("failed to pull command")
         || s.contains("failed to receive message")
         || s.contains("failed to ack message")
@@ -1165,9 +1189,11 @@ fn is_nats_disconnect<E: std::fmt::Display>(err: &E) -> bool {
         || s.contains("disconnected")
 }
 
-/// Decide how the command loop should react to a NATS-path error
-/// (noetl/ai-meta#163): rebuild the subscriber on a hard disconnect, else a brief
-/// backoff-and-retry.  Pure so the reconnect decision is unit-tested directly.
+/// Decide how the command loop should react to a command-path error
+/// (noetl/ai-meta#163): back off on a hard disconnect, else a brief
+/// backoff-and-retry.  Claim-connection failures never reach this classifier;
+/// they are retried inside `EhdbCommandSource::next()`.  Pure so the reconnect
+/// decision is unit-tested directly.
 fn classify_loop_error<E: std::fmt::Display>(err: &E) -> LoopAction {
     if is_nats_disconnect(err) {
         LoopAction::Reconnect
@@ -1473,12 +1499,13 @@ mod tests {
         std::env::remove_var("NOETL_WARM_ORCHESTRATE_PLUGIN");
     }
 
-    // --- noetl/ai-meta#163: main command-loop in-process NATS reconnect ---
+    // --- noetl/ai-meta#163: main command-loop disconnect classifier ---
 
     #[test]
     fn is_nats_disconnect_matches_hard_disconnect_signatures() {
-        // Subscriber's own NATS-layer error wrappers (the strings that actually
-        // reach the loop through `next()` / `ack()` / `nack()`).
+        // Historical NATS-era pull/ack/nack wrapper strings the matcher still
+        // recognises (pinned here so the classifier stays aligned with those
+        // shapes; the live source is EHDB).
         assert!(is_nats_disconnect(
             &"Failed to pull command: connection reset by peer"
         ));
@@ -1500,9 +1527,9 @@ mod tests {
 
     #[test]
     fn is_nats_disconnect_ignores_control_plane_http_failures() {
-        // A control-plane (server) HTTP outage must NOT trigger a NATS reconnect
-        // storm — these take the brief-backoff path so the durable consumer just
-        // redelivers.  (reqwest's connect-refused shape names the SERVER, not NATS.)
+        // A control-plane (server) HTTP outage must NOT trigger a disconnect-class
+        // reconnect storm — these take the brief-backoff path so an unacked claim
+        // just redelivers.  (reqwest's connect-refused shape names the SERVER.)
         assert!(!is_nats_disconnect(
             &"error sending request for url (http://noetl-server:8082/api/commands/claim): error trying to connect: tcp connect error: Connection refused (os error 111)"
         ));
@@ -1524,9 +1551,9 @@ mod tests {
 
     #[test]
     fn reconnect_backoff_doubles_with_ceiling() {
-        // Mirrors the doubling in `reconnect_command_source`: floor → double per
-        // failed attempt → clamp at the 10s ceiling (never regressing the cursor
-        // or hammering a still-down NATS).
+        // Mirrors the doubling in `on_loop_error`: floor → double per
+        // failed attempt → clamp at the 10s ceiling (never hammering a
+        // still-down claim coordinator).
         let mut b = crate::state_builder::REBUILD_BACKOFF_MIN;
         assert_eq!(b, std::time::Duration::from_millis(250));
         for _ in 0..10 {
@@ -1538,9 +1565,10 @@ mod tests {
 
     // A scriptable in-memory `CommandSource` that can inject a hard-disconnect
     // error mid-stream, then (once "reconnected") resume yielding commands — the
-    // unit-level simulation of a `nats-0` bounce.  Its ack log lets the test
-    // assert every command is acked exactly once and in order (cursor intact, no
-    // duplicate or lost command across the reconnect).
+    // unit-level simulation of a transport disconnect (historically modelled on
+    // a `nats-0` bounce).  Its ack log lets the test assert every command is
+    // acked exactly once and in order (cursor intact, no duplicate or lost
+    // command across the reconnect).
     enum Scripted {
         Yield(ClaimOutcome),
         Disconnect,
@@ -1566,8 +1594,8 @@ mod tests {
             match self.script.pop_front() {
                 None | Some(Scripted::End) => Ok(None),
                 Some(Scripted::Disconnect) => {
-                    // The exact shape a hard `nats-0` delete surfaces through the
-                    // subscriber's pull wrapper.
+                    // Historical NATS-era pull-wrapper shape the classifier still
+                    // matches; injected here to simulate a transport disconnect.
                     Err(anyhow::anyhow!(
                         "Failed to pull command: connection reset by peer"
                     ))
@@ -1608,13 +1636,14 @@ mod tests {
         })
     }
 
-    /// Faithful model of `process_commands`' reconnect control flow (it shares the
+    /// Faithful model of `process_commands`' disconnect control flow (it shares the
     /// real `classify_loop_error` decision fn): pull → on a disconnect error,
     /// classify + "reconnect" (here: bump a counter; the script models the healed
     /// stream) without propagating → on a claimed command, dispatch + ack.  Proves
-    /// the loop SURVIVES a hard disconnect (returns Ok, never `exit(1)`), fires the
-    /// reconnect exactly once, and processes/acks every command exactly once and in
-    /// order across the reconnect (no cursor regression, no dup/lost command).
+    /// the loop SURVIVES a simulated transport disconnect (returns Ok, never
+    /// `exit(1)`), fires the reconnect exactly once, and processes/acks every
+    /// command exactly once and in order across the reconnect (no cursor
+    /// regression, no dup/lost command).
     async fn drive_flaky(source: FlakySource) -> (Vec<String>, Vec<String>, u32) {
         let acked = source.acked.clone();
         let nacked = source.nacked.clone();
@@ -1639,7 +1668,7 @@ mod tests {
                     match classify_loop_error(&e) {
                         LoopAction::Reconnect => {
                             reconnects += 1;
-                            // Model the in-process rebuild's backoff bump.
+                            // Model the loop's disconnect backoff bump.
                             backoff = (backoff * 2).min(crate::state_builder::REBUILD_BACKOFF_MAX);
                         }
                         LoopAction::Backoff => {}
@@ -1672,7 +1701,7 @@ mod tests {
     #[tokio::test]
     async fn reconnect_survives_hard_disconnect_and_preserves_cursor() {
         // Two commands, a hard disconnect, then two more — the unit-level shape of
-        // a `nats-0` pod delete mid-stream.
+        // a transport disconnect mid-stream (historically a `nats-0` pod delete).
         let source = FlakySource {
             script: vec![
                 Scripted::Yield(claimed("c1")),
@@ -1689,7 +1718,7 @@ mod tests {
 
         let (processed, acked, reconnects) = drive_flaky(source).await;
 
-        // Survived the disconnect in-process (drive returned; no exit(1)).
+        // Survived the simulated transport disconnect in-process (drive returned; no exit(1)).
         assert_eq!(reconnects, 1, "exactly one in-process reconnect fired");
         // Every command processed exactly once, in order — no cursor regression,
         // no command lost or replayed across the reconnect boundary.
