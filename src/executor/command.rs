@@ -1210,11 +1210,15 @@ impl CommandExecutor {
                             // provider did not do the thing.  Terminate the step.
                             //
                             // `command.failed` is what drives the DAG: orchestrate-core
-                            // state.rs:950 matches `command.failed | action_failed |
-                            // step_failed` to set StepState::Failed.  `call.error` alone
+                            // `apply_event` matches `command.failed | action_failed |
+                            // step_failed`.  A non-loop step is set to StepState::Failed
+                            // immediately; a loop step records the failed iteration and
+                            // `settle_loop_failure` fails it only once its issued
+                            // siblings have settled (noetl/server#669).  Events that
+                            // predate the loop entry are ignored.  `call.error` alone
                             // does NOT fail the node, and neither does a
                             // `command.completed` carrying status=error — that handler
-                            // never reads event.status.  Both were checked.
+                            // never reads event.status.
                             //
                             // SINK: `result.is_success()` stays TRUE for a provider
                             // error (the transport worked), so the ordinary path would
