@@ -1214,8 +1214,7 @@ impl CommandExecutor {
                             // step_failed`.  A non-loop step is set to StepState::Failed
                             // immediately; a loop step records the failed iteration and
                             // `settle_loop_failure` fails it only once its issued
-                            // siblings have settled (noetl/server#669).  Events that
-                            // predate the loop entry are ignored.  `call.error` alone
+                            // siblings have settled (noetl/server#669).  `call.error` alone
                             // does NOT fail the node, and neither does a
                             // `command.completed` carrying status=error — that handler
                             // never reads event.status.
