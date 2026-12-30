@@ -114,8 +114,9 @@ impl CommandBusMode {
             ),
         }
     }
-    /// The worker consumes from the EHDB bus (only in pure `ehdb`; in `shadow`
-    /// NATS stays authoritative and the worker keeps consuming NATS).
+    /// The worker consumes from the EHDB bus. True only for `ehdb`. `shadow`
+    /// still parses, but this returns false, and `Worker::new` then refuses to
+    /// start: NATS was deleted at T5, so there is no other command transport.
     pub fn consumes_ehdb(self) -> bool {
         matches!(self, Self::Ehdb)
     }
@@ -790,9 +791,11 @@ fn member_id(worker_id: &str) -> u32 {
 pub struct EhdbCommandSource {
     claim_addr: String,
     /// This worker's subject subscription filter (e.g. `commands.shared.>` for
-    /// the shared pool on any shard), derived from its `NATS_FILTER_SUBJECT`
-    /// segment. The coordinator only ever hands it a command whose subject
-    /// matches — strict pool + shard isolation (noetl/ai-meta#194 finding #1).
+    /// the shared pool on any shard), derived from the pool segment of
+    /// `NOETL_FEED_FILTER_SUBJECT` (falling back to `NATS_SUBJECT` when that
+    /// env var is unset or blank). The coordinator only ever hands it a command
+    /// whose subject matches — strict pool + shard isolation (noetl/ai-meta#194
+    /// finding #1).
     filter: String,
     member: u32,
     worker_id: String,
@@ -1227,9 +1230,9 @@ mod tests {
             "must echo the offending value: {typo}"
         );
 
-        // ehdb consumes EHDB; shadow keeps consuming NATS (authoritative).
+        // consumes_ehdb is true for ehdb and false for shadow.
         assert!(CommandBusMode::Ehdb.consumes_ehdb() && !CommandBusMode::Shadow.consumes_ehdb());
-        // both ehdb + shadow want the writer to exist; nats does not.
+        // both ehdb + shadow want the writer to exist; the retained Nats variant does not.
         assert!(CommandBusMode::Ehdb.hosts_relevant() && CommandBusMode::Shadow.hosts_relevant());
         assert!(!CommandBusMode::Nats.hosts_relevant());
     }
