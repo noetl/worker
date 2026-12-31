@@ -1048,34 +1048,20 @@ impl CommandExecutor {
         let mut deferred_call_done: Option<ExecutorEvent> = None;
         let tool_result = match dispatch_outcome {
             Ok(result) => {
-                // Emit call.done event with a reference-only result
-                // payload.  The Python broker's
-                // `_validate_reference_only_payload` enforces that
-                // `payload.result` only carries `{status, reference,
-                // context, command_id}` at the top level — the raw
-                // tool fields (`stdout` / `stderr` / `exit_code` /
-                // `data` / `duration_ms`) live INSIDE `context` so
-                // downstream steps can reference them via Jinja
-                // (`step_name.data.rows[N].x`).
-                //
-                // For results under `NOETL_EVENT_RESULT_CONTEXT_MAX_BYTES`
-                // (default 100 KB) the broker persists `context` as-is
-                // and downstream Jinja templates can read the tool
-                // output.  When the JSON would exceed that, the broker
-                // silently drops the context (`_bounded_context`
-                // returns None), so we pre-check the size on the Rust
-                // side and emit a WARN log so operators can see *why*
-                // their large-result step's downstream rendering is
-                // empty.  Until the result-store / `noetl-arrow-cache`
-                // reference path lands (noetl/worker#24), an
-                // over-budget result still ships with just `{status}` —
-                // identical behaviour to a silent broker drop, just
-                // visible in the worker's logs.
-                //
-                // Defensive: the broker forbids `_internal_data` at
-                // any depth in `result.context`.  Our `ToolResult`
-                // doesn't surface that key, so the serialised value
-                // round-trips cleanly through the validator.
+                // Build `payload.result` for `call.done` via
+                // `build_call_done_result`.  When the serialised
+                // context is within the inline budget
+                // (`NOETL_EVENT_RESULT_CONTEXT_MAX_BYTES`, default
+                // `INLINE_CONTEXT_MAX_BYTES` = 100 * 1024 bytes),
+                // the payload is `{status, context}` so downstream
+                // Jinja can read the tool fields.  The
+                // `__orchestrate__` drive result always rides inline.
+                // Over-budget results are written to the durable
+                // result store and/or staged in the same-node shm
+                // cache and ship as a reference (or `{status}` if
+                // both stores fail).  `noetl-server` receives the
+                // event on `POST /api/events`.  See
+                // `build_call_done_result` for the fallback chain.
                 let result_context = serde_json::to_value(&result)
                     .unwrap_or_else(|_| serde_json::json!({ "status": result.status.to_string() }));
                 let mut result_obj = match build_call_done_result(
@@ -2472,36 +2458,38 @@ fn provider_error_summary(value: &serde_json::Value, depth: u8) -> Option<String
 }
 
 /// Build the `payload.result` object for a `call.done` event,
-/// choosing between four exit shapes based on the JSON-serialised
+/// choosing between five exit shapes based on the JSON-serialised
 /// size of the supplied `context` and the success of the durable
 /// result-store write + same-node shm staging.
 ///
 /// Fallback chain (highest fidelity first):
 ///
-/// 1. **Inline.**  Serialised context ≤ [`INLINE_CONTEXT_MAX_BYTES`]
-///    → `{status, context}`.  No HTTP, no shm.  Both cross-node
-///    and colocated consumers read the rendered fields directly
-///    off `result.context`.
+/// 1. **Inline.**  Serialised context ≤ the inline budget from
+///    `NOETL_EVENT_RESULT_CONTEXT_MAX_BYTES` (default
+///    [`INLINE_CONTEXT_MAX_BYTES`]), or the step is
+///    [`ORCHESTRATE_STEP_NAME`] → `{status, context}`.  No HTTP,
+///    no shm.  Both cross-node and colocated consumers read the
+///    rendered fields directly off `result.context`.
 /// 2. **Durable + colocated acceleration.**  Over-budget AND the
 ///    durable PUT to `/api/result/{execution_id}` AND the shm
-///    cache `put` BOTH succeed → `{status, reference}` where
+///    cache `put` BOTH succeed → `{status, context, reference}`
+///    where `context.data` carries `_ref` / `_uri` and
 ///    `reference` is a `ResultRef`-shaped dict carrying the
 ///    `noetl://` URI for cross-node fetch + a nested `ipc` field
 ///    with the [`IpcHint`] for same-node attach.  Mirrors the
 ///    Python worker's `TempStore.put_ipc_bytes` shape.
 /// 3. **Durable only.**  Over-budget, durable PUT succeeds, shm
-///    cache `put` fails → same `reference = ResultRef` dict but
-///    without the `ipc` field.  Cross-node consumers work; same-
-///    node consumers pay the durable round-trip instead of taking
-///    the shm shortcut.
+///    cache `put` fails → same `{status, context, reference}`
+///    with the `ResultRef` dict but without the `ipc` field.
+///    Cross-node consumers work; same-node consumers pay the
+///    durable round-trip instead of taking the shm shortcut.
 /// 4. **Colocated only.**  Over-budget, durable PUT fails, shm
 ///    cache `put` succeeds → `{status, reference}` carrying the
 ///    bare [`IpcHint`] (matches noetl/worker#28 behaviour).
 ///    Same-node consumers still read; cross-node consumers get
 ///    nothing.  WARN-logged so operators see the degradation.
 /// 5. **Status only.**  Over-budget, both durable AND shm fail →
-///    `{status}`.  Predictable + visible fallback rather than a
-///    silent broker drop.  ERROR-logged.
+///    `{status}`.  Predictable + visible fallback.  ERROR-logged.
 ///
 /// Errors only if the serde serialisation itself fails (which
 /// shouldn't happen for `serde_json::Value` inputs but the
