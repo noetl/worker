@@ -1059,8 +1059,11 @@ impl CommandExecutor {
                 // Over-budget results are written to the durable
                 // result store and/or staged in the same-node shm
                 // cache and ship as a reference (or `{status}` if
-                // both stores fail).  `noetl-server` receives the
-                // event on `POST /api/events`.  See
+                // both stores fail).  `noetl-server` receives
+                // per-event emits on `POST /api/events`.  With
+                // `NOETL_WORKER_FUSE_LIFECYCLE` on, eligible steps
+                // send `call.done` + `command.completed` together
+                // on `POST /api/events/seq`.  See
                 // `build_call_done_result` for the fallback chain.
                 let result_context = serde_json::to_value(&result)
                     .unwrap_or_else(|_| serde_json::json!({ "status": result.status.to_string() }));
@@ -2190,11 +2193,10 @@ async fn resolve_auth_alias_through_outage(
 }
 
 /// Soft upper bound for the JSON-serialised size of
-/// `payload.result.context` on `call.done` events.  Matches the
-/// Python broker's `NOETL_EVENT_RESULT_CONTEXT_MAX_BYTES` default
-/// (the broker's `_bounded_context` returns None and silently
-/// drops the field above this threshold; we pre-check Rust-side
-/// so operators see a WARN log instead of a silent drop).
+/// `payload.result.context` on `call.done` events.  Default for
+/// `NOETL_EVENT_RESULT_CONTEXT_MAX_BYTES`.  Context above this
+/// budget is offloaded by `build_call_done_result` (durable
+/// result-store write and/or same-node Arrow IPC reference).
 const INLINE_CONTEXT_MAX_BYTES: usize = 100 * 1024;
 
 /// The synthetic step name the server assigns to the control-plane drive
@@ -9643,8 +9645,9 @@ mod tests {
     }
 
     /// Branch 2 — over-budget AND both durable PUT + shm staging
-    /// succeed → `{status, reference}` carrying a `ResultRef`-shaped
-    /// dict with a nested `ipc` field for the colocated fast path.
+    /// succeed → `{status, context: {data: {_ref, _uri}}, reference}`
+    /// carrying a `ResultRef`-shaped dict with a nested `ipc` field
+    /// for the colocated fast path.
     #[tokio::test]
     async fn build_call_done_result_uses_durable_plus_ipc_when_both_succeed() {
         let cache = test_cache("wkr-test-durable-plus-ipc");
@@ -10000,7 +10003,8 @@ mod tests {
 
     /// Branch 3 — over-budget AND durable PUT succeeds BUT shm
     /// staging fails (e.g. cache budget exhausted) → `{status,
-    /// reference}` is the `ResultRef` dict WITHOUT an `ipc` field.
+    /// context: {data: {_ref, _uri}}, reference}` where `reference`
+    /// is the `ResultRef` dict WITHOUT an `ipc` field.
     /// Cross-node consumers still work; same-node consumers pay
     /// the durable round-trip.
     #[tokio::test]
@@ -10131,10 +10135,11 @@ mod tests {
     }
 
     /// Boundary check: under-budget → no reference; over-budget →
-    /// no inline context (regardless of which over-budget branch
-    /// fires).  Uses an unreachable client so the over-budget path
-    /// takes the shm-only branch, which is sufficient for proving
-    /// the inline-vs-reference decision.
+    /// offload.  Durable branches still embed inline `context.data`
+    /// (`_ref` / `_uri`); the shm-only and status-only branches omit
+    /// the original inline context.  Uses an unreachable client so
+    /// the over-budget path takes the shm-only branch, which is
+    /// sufficient for proving the inline-vs-reference decision.
     #[tokio::test]
     async fn build_call_done_result_boundary_check() {
         let cache = test_cache("wkr-test-bound");

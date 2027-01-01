@@ -49,13 +49,16 @@ wasmtime = { version = "27", optional = true }
 #   JSON, so cross-stack consumers can read the bytes with
 #   `pyarrow.ipc.RecordBatchStreamReader` directly + colocated
 #   consumers benefit from the columnar layout in the shm cache.
-# - `ResultFetchTool` (2.11.0, noetl/tools#8): the playbook-facing
-#   surface for explicit cross-step / cross-node fetches of a
-#   `noetl://execution/<eid>/result/<step>/<id>` URI.  Tool kind
-#   `result_fetch` is dispatched through the noetl-tools registry
-#   when a playbook step declares it.  Per
+# - `ResultFetchTool` (2.11.0, noetl/tools#8): registry tool that
+#   materialises a `noetl://execution/<eid>/result/<step>/<id>` URI.
+#   The worker still registers kind `result_fetch` through
+#   `create_default_registry()`.  Playbooks cannot declare
+#   `kind: result_fetch`: noetl-server rejects that kind
+#   (orchestrate-core `ToolKind` has no `result_fetch`).  The
+#   supported playbook form is `kind: artifact` with `action: get`
+#   and `input.result_ref` (noetl/tools#152, commit b808ba8).  Per
 #   `agents/rules/execution-model.md` fetch policy belongs in the
-#   playbook layer; this tool is the surface authors invoke.
+#   playbook layer; authors invoke it through that artifact step.
 # - `NatsTool` (2.15.0, noetl/tools#12): JetStream / K/V / Object
 #   Store operations dispatched via `tool_kind = "nats"`.  No
 #   per-variant match arm needed — the dynamic registry handles it.
