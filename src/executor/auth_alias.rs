@@ -77,12 +77,11 @@ use crate::client::{ControlPlaneClient, Credential};
 /// See [noetl/ai-meta#78](https://github.com/noetl/ai-meta/issues/78).
 #[derive(Debug, thiserror::Error)]
 pub enum CredentialResolutionError {
-    /// The keychain returned a clean 404 for `/api/keychain/<alias>` —
+    /// The server returned a clean 404 for `GET /api/credentials/{alias}` —
     /// the alias is not bound.  **Terminal**: the binding won't appear
     /// on a retry, so the execution should fail cleanly rather than
-    /// hang.  (The credential *record* may still exist in the separate
-    /// `/api/credentials/<alias>` store; this error is specifically the
-    /// keychain-binding lookup the worker performs at dispatch time.)
+    /// hang.  This is the credential lookup the worker performs at
+    /// dispatch time (`ControlPlaneClient::get_credential`).
     #[error("Credential alias '{alias}' not found in keychain (server returned 404 for /api/credentials/{alias})")]
     AliasNotFound { alias: String },
 
