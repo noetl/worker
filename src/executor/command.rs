@@ -607,7 +607,8 @@ impl CommandExecutor {
         // reads off the bounded summary without a store round-trip, and unrelated
         // upstream results stay as references.  The template source is this
         // command's `input` (the tool config + args the tool will render).  No-op
-        // when nothing is referenced — the default flag-off path costs one lookup.
+        // when nothing is referenced — that path costs one lookup.  Server
+        // `refs_in_state` (`NOETL_REFS_IN_STATE`) defaults to true.
         let template_src = serde_json::to_string(&command.input).unwrap_or_default();
         resolve_context_references(&mut ctx.variables, &template_src, &dispatch_client).await;
 
@@ -2506,13 +2507,14 @@ async fn build_call_done_result(
     client: &ControlPlaneClient,
 ) -> Result<serde_json::Value, serde_json::Error> {
     // Producer-side credential scrub per
-    // `agents/rules/execution-model.md` secrets rule.  The Python
-    // server already scrubs `PUT /api/result/{execution_id}` bodies
-    // at the boundary, but the worker emits THREE paths from this
-    // function (inline `context`, durable PUT, shm cache stage) and
-    // only the durable one rides through the server-side scrub.
-    // Scrubbing here covers all three at once and shortens the
-    // wire-transit window even for the durable path.
+    // `agents/rules/execution-model.md` secrets rule.  The Rust
+    // noetl-server `put_result` handler stores
+    // `PUT /api/result/{execution_id}` bodies without scrubbing
+    // credentials, so the worker-side scrub is the only scrub on
+    // that path.  This function emits THREE paths (inline `context`,
+    // durable PUT, shm cache stage).  Scrubbing here covers all
+    // three at once and shortens the wire-transit window even for
+    // the durable path.
     //
     // We clone-and-scrub instead of mutating in place because the
     // caller (`CommandExecutor::execute`) emits the unscrubbed
@@ -4231,7 +4233,8 @@ fn flat_with_data(data: &serde_json::Value) -> serde_json::Value {
 /// over-budget upstream result a step doesn't consume stays a reference and the
 /// worker render never inflates foreign bulk.  Predicate-only / `_ref`-only /
 /// summary-satisfiable access leaves the small summary in place.  No references
-/// → no-op (the default flag-off path costs one map lookup).
+/// → no-op (one map lookup).  Server `refs_in_state` (`NOETL_REFS_IN_STATE`)
+/// defaults to true.
 async fn resolve_context_references(
     variables: &mut std::collections::HashMap<String, serde_json::Value>,
     template_src: &str,
@@ -9003,15 +9006,15 @@ mod tests {
         let summary = locator.clone();
         let mut variables = std::collections::HashMap::new();
         variables.insert(step.to_string(), summary);
-        // ⚠ The `reference` block is deliberately NOT carried here. With
-        // `NOETL_REFS_IN_STATE` unset — which is how prod runs — the
-        // orchestrator strips it, and the parent receives only the inline
-        // accessors. That is verbatim what prod execution 358323454170112000
-        // delivered (see
-        // `reference_locators_finds_the_locator_in_a_real_parent_steps_entry`),
-        // and it is precisely why FIX 2 is the fix: with `reference.uri` gone,
-        // the accessor `_uri` is the ONLY canonical locator that reaches the
-        // consumer.
+        // ⚠ The `reference` block is deliberately NOT carried here. The
+        // parent receives only the inline accessors — the shape prod
+        // execution 358323454170112000 delivered (see
+        // `reference_locators_finds_the_locator_in_a_real_parent_steps_entry`).
+        // Server `refs_in_state` (`NOETL_REFS_IN_STATE`) defaults to true
+        // and keeps `{reference}` on the event; this fixture still covers
+        // the locator-only shape. That is why FIX 2 is the fix: with
+        // `reference.uri` gone, the accessor `_uri` is the ONLY canonical
+        // locator that reaches the consumer.
         let mut child_result = emitted.clone();
         child_result.as_object_mut().unwrap().remove("reference");
         variables.insert(

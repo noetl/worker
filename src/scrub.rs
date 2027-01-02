@@ -6,21 +6,20 @@
 //! > or result payloads must mask resolved credential values before
 //! > they leave the server.
 //!
-//! The Python server already calls
-//! [`noetl.core.credential_refs.producer_scrub_payload`][py] on every
-//! `PUT /api/result/{execution_id}` body before durable storage, so a
-//! worker that doesn't scrub still ends up with redacted values in
-//! the durable result store.  This module shortens the **wire-transit
-//! window**: a third party watching the worker → server HTTP traffic
-//! (mitmproxy on the cluster network, malicious sidecar) sees redacted
-//! values too, not just the persisted ones.
+//! The Rust noetl-server stores `PUT /api/result/{execution_id}` bodies
+//! as received: [`put_result`][put] hands the body to
+//! `ResultStoreService::put` (or `mint_ref_only` when dual-write is
+//! retired) and does not scrub credentials.  The worker-side scrub in
+//! this module is the only scrub on that path.  Scrubbing here also
+//! shortens the **wire-transit window**: a third party watching the
+//! worker → server HTTP traffic (mitmproxy on the cluster network,
+//! malicious sidecar) sees redacted values.
 //!
 //! It also covers the inline `result.context` path and the shared-
-//! memory cache stage — neither of those rides through Python's
-//! server-side scrubber, so without this module a tool that
-//! accidentally surfaces a credential in its stdout / JSON output
-//! would leak it into both the event log AND the colocated consumer's
-//! shm read.
+//! memory cache stage.  Without this module a tool that accidentally
+//! surfaces a credential in its stdout / JSON output would leak it
+//! into the event log, the durable result store, AND the colocated
+//! consumer's shm read.
 //!
 //! ## What gets redacted
 //!
@@ -46,9 +45,11 @@
 //! - **Keychain-manifest-driven values** (Python's `_keychain_manifest`
 //!   path).  The Rust worker doesn't currently propagate the manifest
 //!   into `Command.input.render_context`; once it does, we'll extend
-//!   the scrubber to honor it.  Until then the Python server's
-//!   manifest-driven scrub at the `PUT /api/result` boundary catches
-//!   these for the durable path.
+//!   the scrubber to honor it.  The Rust noetl-server `put_result`
+//!   handler does not apply a manifest-driven scrub at the
+//!   `PUT /api/result` boundary, so those values are stored as
+//!   received unless they also match a sensitive key or secret
+//!   pattern above.
 //! - **Arbitrary "long alphanumeric string" values** that COULD be
 //!   secrets but also could be execution ids, document ids, etc.
 //!   Python ships a separate `_is_response_secret_value` for the
@@ -65,7 +66,7 @@
 //! before calling.
 //!
 //! [rule]: https://github.com/noetl/ai-meta/blob/main/agents/rules/execution-model.md
-//! [py]: https://github.com/noetl/noetl/blob/main/noetl/core/credential_refs.py
+//! [put]: https://github.com/noetl/server/blob/main/src/handlers/result_store.rs
 
 /// Replacement string for redacted values.  Matches Python's
 /// `noetl.core.sanitize.REDACTED` so a credential leak that gets
