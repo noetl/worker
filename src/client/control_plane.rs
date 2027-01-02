@@ -24,8 +24,8 @@ pub use noetl_executor::events::ExecutorEvent;
 
 /// Response shape from `PUT /api/result/{execution_id}`.
 ///
-/// Mirrors the Python server's `ResultPutResponse` (see
-/// `noetl/server/api/result/endpoint.py`).  The `ref` field is the
+/// Mirrors the Rust `noetl-server`'s `ResultPutResponse` (see
+/// `src/services/result_store.rs` in noetl/server).  The `ref` field is the
 /// `noetl://execution/<eid>/result/<name>/<id>` URI that downstream
 /// consumers resolve via `GET /api/result/resolve?ref=<uri>`.  The
 /// other fields are metadata the producer stamps onto the
@@ -241,12 +241,13 @@ pub struct Command {
 impl Command {
     /// Extract command_id from metadata (or fallback).
     ///
-    /// Accepts the JSON value as either a string OR a number — the
-    /// Python broker now emits `command_id` as a `bigint` snowflake
-    /// (numeric JSON literal) in its outgoing payloads.  When the
-    /// value is missing entirely, falls back to a synthetic id
-    /// constructed from `execution_id` + `node_name` for diagnostic
-    /// purposes.
+    /// Accepts the JSON value as either a string OR a number.  The
+    /// Rust `noetl-server` writes `meta.command_id` as a string on
+    /// `CommandResponse` (`GET /api/commands/{event_id}` and the
+    /// claim response); a numeric JSON literal is still accepted.
+    /// When the value is missing entirely, falls back to a synthetic
+    /// id constructed from `execution_id` + `node_name` for
+    /// diagnostic purposes.
     pub fn command_id(&self) -> String {
         self.meta
             .get("command_id")
@@ -648,7 +649,8 @@ impl ControlPlaneClient {
     /// Emit an event to the control plane.
     ///
     /// R-1.2 PR-EE-3: takes `ExecutorEvent` (the shared envelope) so
-    /// the wire shape matches what `noetl-server` (Rust + Python) and
+    /// the wire shape matches what the Rust `noetl-server`
+    /// (`POST /api/events`, `EventRequest`) and
     /// `noetl-executor` already produce / consume.  See the
     /// [event-envelope wiki page][ee] for the field-by-field
     /// contract.
@@ -1203,12 +1205,12 @@ impl ControlPlaneClient {
 
     /// Store a result payload in the durable result store.
     ///
-    /// Calls `PUT /api/result/{execution_id}` on the Python server
-    /// with a `ResultPutRequest`-shaped body and returns the
-    /// `ResultRef` the server allocated.  Used by
+    /// Calls `PUT /api/result/{execution_id}` on the Rust
+    /// `noetl-server` with a `PutResultBody`-shaped body and returns
+    /// the server's `ResultPutResponse`.  Used by
     /// `CommandExecutor::build_call_done_result` for the cross-node
     /// reference path of `noetl/worker#24` — when a tool's
-    /// serialised `result.context` exceeds the broker's inline
+    /// serialised `result.context` exceeds the worker's inline
     /// budget, the worker stages the bytes here and emits a
     /// `result.reference` carrying the returned URI.
     ///
@@ -1338,12 +1340,14 @@ impl ControlPlaneClient {
 
     /// Register the worker pool with the control plane.
     ///
-    /// Wire shape matches the Python broker's `RuntimeRegistrationRequest`:
+    /// Wire shape matches the Rust `noetl-server`'s
+    /// `RegisterRuntimeRequest` (`POST /api/worker/pool/register`):
     /// `name` (the unique component name; we pass `worker_id`),
-    /// `component_type` (`worker_pool`), `runtime` (`rust`),
-    /// `status` (`ready`), `capacity` (max-concurrent dispatches),
-    /// `hostname`, plus a `labels` map carrying the pool name so
-    /// multi-pool deployments can filter on it.
+    /// `component_type` (`worker_pool`; the server aliases this onto
+    /// `kind`), `runtime` (JSON object with `kind` and the sealing
+    /// public key), `status` (`ready`), `hostname`, plus a `labels`
+    /// map carrying the pool name so multi-pool deployments can
+    /// filter on it.
     ///
     /// Pre-fix sent `{worker_id, pool_name, hostname}` which the
     /// broker rejected with `Field required: body.name` — kind
@@ -1389,9 +1393,10 @@ impl ControlPlaneClient {
 
     /// Send a heartbeat to the control plane.
     ///
-    /// Wire shape matches the Python broker's
-    /// `RuntimeHeartbeatRequest`: `name` only.  The broker upserts
-    /// the heartbeat timestamp keyed by `name`.
+    /// Wire shape matches the Rust `noetl-server`'s
+    /// `HeartbeatRequest` (`POST /api/worker/pool/heartbeat`):
+    /// `name` only.  The server updates the heartbeat timestamp
+    /// keyed by `kind` + `name` (`kind` defaults to `worker_pool`).
     ///
     /// ⚠ noetl/ai-meta#495: returns what the server SAID, not just `Ok`. It used
     /// to log a non-2xx and return `Ok(())`, so a `404 Runtime not found` — the
@@ -1423,9 +1428,10 @@ impl ControlPlaneClient {
 
     /// Deregister the worker pool.
     ///
-    /// Wire shape matches the Python broker's deregister endpoint:
-    /// `name` + `component_type`.  POST (not DELETE) — the broker
-    /// expects a JSON body with the component name and type.
+    /// Wire shape matches the Rust `noetl-server`'s
+    /// `DeregisterRequest` (`DELETE /api/worker/pool/deregister`):
+    /// `name` + `component_type`.  DELETE with a JSON body — the
+    /// server expects the component name and type.
     pub async fn deregister_worker(&self, worker_id: &str, _pool_name: &str) -> Result<()> {
         // ⚠ DELETE, not POST (noetl/ai-meta#514). The server routes this path as DELETE;
         // a POST got 405 and deregistration never worked. Nothing noticed until the #511
@@ -2077,8 +2083,8 @@ mod tests {
         let json = serde_json::to_string(&event).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
 
-        // Top-level shape matches the server's `EventRequest` /
-        // Python `EventEmitRequest` after EE-2 + EE-4.
+        // Top-level shape matches the Rust `noetl-server`'s
+        // `EventRequest` (`POST /api/events`) after EE-2 + EE-4.
         assert_eq!(parsed["event_type"], "command.started");
         assert_eq!(parsed["execution_id"], 12345);
         assert_eq!(parsed["step"], "fetch_calendar");
@@ -2131,8 +2137,8 @@ mod tests {
         assert_eq!(command.command_id(), "cmd-abc");
     }
 
-    /// `ResultPutResponse` matches the Python server's
-    /// `ResultPutResponse` wire shape (noetl/server/api/result/endpoint.py).
+    /// `ResultPutResponse` matches the Rust `noetl-server`'s
+    /// `ResultPutResponse` wire shape (`src/services/result_store.rs`).
     /// Lock the field names in so a future server-side rename
     /// surfaces here at build time.
     #[test]
